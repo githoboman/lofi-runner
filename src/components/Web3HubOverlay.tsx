@@ -45,7 +45,6 @@ export type PendingSuiAction =
 interface Web3HubOverlayProps {
   save: SaveData;
   account: GoogleAccountProfile | null;
-  authReady: boolean;
   suiBalanceFormatted: string | null;
   busyAction: string | null;
   statusMessage: string | null;
@@ -55,7 +54,6 @@ interface Web3HubOverlayProps {
   onRefreshDailyRuns: () => void;
   onClose: () => void;
   onSignInGoogle: () => void;
-  onSignInGoogleRedirect: () => void;
   onSignOutGoogle: () => void;
   onSwitchNetwork: (network: SuiNetworkId) => void;
   onSaveSuiIdentifier: (identifier: string) => Promise<void>;
@@ -133,7 +131,6 @@ function GoogleLogo({ className = 'h-4 w-4' }: { className?: string }) {
 export function Web3HubOverlay({
   save,
   account,
-  authReady,
   suiBalanceFormatted,
   busyAction,
   statusMessage,
@@ -143,7 +140,6 @@ export function Web3HubOverlay({
   onRefreshDailyRuns,
   onClose,
   onSignInGoogle,
-  onSignInGoogleRedirect,
   onSignOutGoogle,
   onSwitchNetwork,
   onSaveSuiIdentifier,
@@ -236,21 +232,21 @@ export function Web3HubOverlay({
           : 'Save Sui Address / Name';
 
   return (
-    <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/84 p-2.5 sm:p-6">
-      <div className="flex max-h-[92dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/14 bg-[#0d1424] shadow-2xl">
+    <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/84 p-3.5 sm:p-6">
+      <div className="flex max-h-[78dvh] sm:max-h-[90dvh] w-full max-w-[356px] sm:max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/14 bg-[#0d1424] shadow-2xl">
         {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 px-3.5 py-3 sm:px-6 sm:py-3.5">
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5 sm:px-6 sm:py-3.5">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onClose}
-              className="flex items-center gap-1 rounded-lg border border-white/14 bg-white/5 px-2.5 sm:px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0 touch-manipulation"
+              className="flex items-center gap-1 rounded-lg border border-white/14 bg-white/5 px-2 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0 touch-manipulation"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
               Back
             </button>
             <div className="min-w-0">
-              <h2 className="font-[var(--font-display)] text-base sm:text-xl font-extrabold text-white leading-tight truncate">
+              <h2 className="font-[var(--font-display)] text-sm sm:text-xl font-extrabold text-white leading-tight truncate">
                 Account &amp; Sui Rewards
               </h2>
               <p className="hidden sm:block text-[11px] text-slate-400">
@@ -260,7 +256,7 @@ export function Web3HubOverlay({
           </div>
 
           {/* Network Switcher */}
-          <div className="flex items-center gap-1 rounded-xl border border-white/12 bg-[#080d19] p-1 shrink-0">
+          <div className="flex items-center gap-1 rounded-xl border border-white/12 bg-[#080d19] p-0.5 sm:p-1 shrink-0">
             {(['testnet', 'mainnet'] as SuiNetworkId[]).map((net) => {
               const active = network === net;
               return (
@@ -268,7 +264,7 @@ export function Web3HubOverlay({
                   key={net}
                   type="button"
                   onClick={() => onSwitchNetwork(net)}
-                  className={`rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap touch-manipulation ${
+                  className={`rounded-lg px-2 sm:px-3 py-1 sm:py-1.5 text-[10px] sm:text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap touch-manipulation ${
                     active
                       ? 'bg-sky-400 text-slate-950 font-bold'
                       : 'text-slate-300 hover:text-white hover:bg-white/5'
@@ -282,9 +278,9 @@ export function Web3HubOverlay({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3.5 sm:p-6 space-y-4 sm:space-y-5">
+        <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 sm:p-6 space-y-3 sm:space-y-5">
           {/* Google Account Card */}
-          <section className="rounded-xl border border-white/12 bg-[#111a2e] p-4">
+          <section className="rounded-xl border border-white/12 bg-[#111a2e] p-3 sm:p-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 {account && account.photoURL && !avatarFailed ? (
@@ -335,7 +331,8 @@ export function Web3HubOverlay({
                 {!account ? (
                   <button
                     type="button"
-                    disabled={!authReady || busyAction !== null}
+                    data-auth-trigger="true"
+                    disabled={busyAction !== null}
                     onClick={onSignInGoogle}
                     className="flex items-center justify-center gap-2.5 rounded-xl bg-white px-4 py-2.5 text-xs font-bold text-slate-900 hover:bg-slate-100 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap min-h-[42px] touch-manipulation"
                   >
@@ -481,15 +478,15 @@ export function Web3HubOverlay({
             {statusMessage && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
                 <span>{statusMessage}</span>
-                {!account && !isInEmbeddedIframe() && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={onSignInGoogleRedirect}
+                {!account && isInEmbeddedIframe() && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="rounded-md bg-sky-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation shrink-0"
                   >
-                    Use Full-Page Sign-In
-                  </button>
+                    Open in New Tab
+                  </a>
                 )}
               </div>
             )}
@@ -566,7 +563,8 @@ export function Web3HubOverlay({
                 {!account && (
                   <button
                     type="button"
-                    disabled={!authReady || busyAction !== null}
+                    data-auth-trigger="true"
+                    disabled={busyAction !== null}
                     onClick={onSignInGoogle}
                     className="flex items-center justify-center gap-2 rounded-lg bg-white px-3.5 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100 cursor-pointer whitespace-nowrap shrink-0 touch-manipulation"
                   >
@@ -690,6 +688,7 @@ export function Web3HubOverlay({
 
               <button
                 type="button"
+                data-auth-trigger={!account ? 'true' : undefined}
                 disabled={(account !== null && claimableCoins <= 0) || busyAction !== null}
                 onClick={() => requestSuiAction({ type: 'claim_coins' })}
                 className={`mt-3.5 w-full rounded-xl py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
@@ -738,6 +737,7 @@ export function Web3HubOverlay({
 
               <button
                 type="button"
+                data-auth-trigger={!account ? 'true' : undefined}
                 disabled={(account !== null && !canSubmitScore) || busyAction !== null}
                 onClick={() => requestSuiAction({ type: 'submit_score' })}
                 className={`mt-3.5 w-full rounded-xl py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
@@ -805,18 +805,26 @@ export function Web3HubOverlay({
 
                     <div className="mt-2.5 w-full">
                       {minted ? (
-                        <a
-                          href={getExplorerTxUrl(minted.network, minted.digest)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 whitespace-nowrap"
-                        >
-                          <Check className="h-3 w-3" />
-                          Minted
-                        </a>
+                        !LOFI_MOVE_PACKAGE_ID.startsWith('0x0') ? (
+                          <a
+                            href={getExplorerTxUrl(minted.network, minted.digest)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 whitespace-nowrap"
+                          >
+                            <Check className="h-3 w-3" />
+                            Minted
+                          </a>
+                        ) : (
+                          <span className="flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-bold text-emerald-300 whitespace-nowrap">
+                            <Check className="h-3 w-3" />
+                            Recorded
+                          </span>
+                        )
                       ) : unlocked ? (
                         <button
                           type="button"
+                          data-auth-trigger={!account ? 'true' : undefined}
                           disabled={busyAction !== null}
                           onClick={() => requestSuiAction({ type: 'mint_yeti', charId: char.id })}
                           className={`w-full rounded-lg py-1.5 text-[11px] font-bold whitespace-nowrap ${
@@ -892,15 +900,21 @@ export function Web3HubOverlay({
                           {rcpt.digest.slice(0, 12)}... · {rcpt.network}
                         </div>
                       </div>
-                      <a
-                        href={getExplorerTxUrl(rcpt.network, rcpt.digest)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center gap-1 text-[11px] font-semibold text-sky-300 hover:text-sky-200 whitespace-nowrap shrink-0"
-                      >
-                        Explorer
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                      {rcpt.mode === 'wallet' && !LOFI_MOVE_PACKAGE_ID.startsWith('0x0') ? (
+                        <a
+                          href={getExplorerTxUrl(rcpt.network, rcpt.digest)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 text-[11px] font-semibold text-sky-300 hover:text-sky-200 whitespace-nowrap shrink-0"
+                        >
+                          Explorer
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : (
+                        <span className="text-[10px] font-semibold text-slate-400 whitespace-nowrap shrink-0">
+                          Cloud Proof
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>

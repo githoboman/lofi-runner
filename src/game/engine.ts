@@ -53,7 +53,7 @@ export interface EngineCallbacks {
 const _camTargetPos = new THREE.Vector3();
 const _camLookAt = new THREE.Vector3();
 
-const FLY_BARREL_DURATION = 0.44;
+const FLY_BARREL_DURATION = 0.36;
 const FLY_LOOP_DURATION = 0.62;
 const FLY_SWOOP_DURATION = 0.68;
 
@@ -539,6 +539,7 @@ export class RunnerEngine {
       this.pools.clearObstaclesInRange(-95, 12);
     }
     this.yeti.clearSwordTrail();
+    this.yeti.resetPose();
     if (this.hunterActive) {
       this.villain.startChase();
     } else {
@@ -562,15 +563,9 @@ export class RunnerEngine {
       this.lane--;
       this.yeti.triggerLaneSnap(-1);
       const charCfg = getCharacterById(this.characterId);
-      if (this.starTimer > 0 && this.flyBarrelTimer <= 0) {
-        this.flyBarrelTimer = FLY_BARREL_DURATION;
-        this.flyBarrelDir = -1;
-        this.yeti.triggerFlightStuntImpulse(-1);
-        const pts = Math.round(45 * charCfg.perks.stuntBonusMult);
-        this.addBonus(pts, `Barrel Roll +${pts}`);
-        this.audio.play('flyStunt');
-        this.cameraFovKick = 4.5;
-        this.pools.spawnBurst(this.playerX, this.playerY + 1.0, 0, 0xfde047, 12);
+      if (this.starTimer > 0) {
+        this.flyBarrelTimer = 0;
+        this.pools.spawnBurst(this.playerX, this.playerY + 0.9, 0, charCfg.trailColor, 5);
       } else {
         this.pools.spawnBurst(this.playerX, this.playerY + 0.3, 0.2, charCfg.trailColor, 4);
       }
@@ -583,15 +578,9 @@ export class RunnerEngine {
       this.lane++;
       this.yeti.triggerLaneSnap(1);
       const charCfg = getCharacterById(this.characterId);
-      if (this.starTimer > 0 && this.flyBarrelTimer <= 0) {
-        this.flyBarrelTimer = FLY_BARREL_DURATION;
-        this.flyBarrelDir = 1;
-        this.yeti.triggerFlightStuntImpulse(1);
-        const pts = Math.round(45 * charCfg.perks.stuntBonusMult);
-        this.addBonus(pts, `Barrel Roll +${pts}`);
-        this.audio.play('flyStunt');
-        this.cameraFovKick = 4.5;
-        this.pools.spawnBurst(this.playerX, this.playerY + 1.0, 0, 0xfde047, 12);
+      if (this.starTimer > 0) {
+        this.flyBarrelTimer = 0;
+        this.pools.spawnBurst(this.playerX, this.playerY + 0.9, 0, charCfg.trailColor, 5);
       } else {
         this.pools.spawnBurst(this.playerX, this.playerY + 0.3, 0.2, charCfg.trailColor, 4);
       }
@@ -1302,13 +1291,14 @@ export class RunnerEngine {
       0,
       1,
     );
-    this.prevPlayerX = this.playerX;
-    const targetX = LANE_X[this.lane];
-    this.playerX = THREE.MathUtils.damp(this.playerX, targetX, 21 + speedRatioPre * 8, dt);
-    const laneVelocity = (this.playerX - this.prevPlayerX) / Math.max(dt, 0.001);
-
     const activeSceneNow = SCENE_ORDER[this.sceneIndex];
     const isCyberSpaceFloat = this.worldSlideActive && activeSceneNow === 'cyber_foundry';
+    const isAerialFlight = this.starTimer > 0 || isCyberSpaceFloat;
+    this.prevPlayerX = this.playerX;
+    const targetX = LANE_X[this.lane];
+    const laneDamp = isAerialFlight ? 16.5 + speedRatioPre * 5.5 : 21 + speedRatioPre * 8;
+    this.playerX = THREE.MathUtils.damp(this.playerX, targetX, laneDamp, dt);
+    const laneVelocity = (this.playerX - this.prevPlayerX) / Math.max(dt, 0.001);
     const slideFloorY =
       this.worldSlideActive && !isCyberSpaceFloat
         ? Math.max(0, 5.56 - Math.sqrt(Math.max(1, 5.6 * 5.6 - this.playerX * this.playerX)))

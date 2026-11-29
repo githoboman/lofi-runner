@@ -86,6 +86,25 @@ function createToonGradientTexture(): THREE.DataTexture {
   return tex;
 }
 
+const _axisX = new THREE.Vector3(1, 0, 0);
+const _axisY = new THREE.Vector3(0, 1, 0);
+const _axisZ = new THREE.Vector3(0, 0, 1);
+const _qPitch = new THREE.Quaternion();
+const _qRoll = new THREE.Quaternion();
+const _qYaw = new THREE.Quaternion();
+const CENTER_PIVOT_Y = 1.05;
+
+function easeInOutCubic(t: number): number {
+  const c = THREE.MathUtils.clamp(t, 0, 1);
+  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+}
+
+function wrapAngleRad(angle: number): number {
+  let a = (angle + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+}
+
 /**
  * Lofi & Mystic Yetis 5-Character Controller.
  * Features sculpted toon-outlined 3D anatomy, 2-segment articulated limbs,
@@ -103,6 +122,7 @@ export class YetiController {
   private flameOutlineMat: THREE.MeshBasicMaterial;
   private slimeOutlineMat: THREE.MeshBasicMaterial;
 
+  private centerPivot = new THREE.Group();
   private proceduralRoot = new THREE.Group();
   private characterContainer = new THREE.Group();
   private glbGroup: THREE.Group | null = null;
@@ -130,6 +150,17 @@ export class YetiController {
 
   // Dedicated Dampened Harmonic Oscillator physics controller for ear flaps, pouches, pendant & tail/cape
   private springPhysics = new AccessorySpringController();
+
+  // Smooth decoupled base orientation + stunt continuity tracking (prevents 360° unwind snaps)
+  private basePitch = 0;
+  private baseRoll = 0;
+  private baseYaw = Math.PI;
+  private lastFinalPitch = 0;
+  private lastFinalRoll = 0;
+  private prevRollStuntActive = false;
+  private prevPitchStuntActive = false;
+  private smoothedLaneVel = 0;
+  private wasMenuPreview = true;
 
   private runCycle = 0;
   private emoteTimer = 0;
@@ -173,9 +204,13 @@ export class YetiController {
     this.contactShadow.position.y = 0.03;
     this.root.add(this.contactShadow);
 
+    this.centerPivot.position.y = CENTER_PIVOT_Y;
+    this.bodyPivot.add(this.centerPivot);
+
+    this.proceduralRoot.position.y = -CENTER_PIVOT_Y;
     this.proceduralRoot.rotation.y = Math.PI;
     this.proceduralRoot.add(this.characterContainer);
-    this.bodyPivot.add(this.proceduralRoot);
+    this.centerPivot.add(this.proceduralRoot);
 
     this.buildPowerupEffects();
     this.springPhysics.configureForCharacter(this.currentChar.id);
@@ -236,6 +271,19 @@ export class YetiController {
 
   public clearSwordTrail(): void {
     this.bladeTrail.clear();
+  }
+
+  public resetPose(): void {
+    this.basePitch = 0;
+    this.baseRoll = 0;
+    this.baseYaw = 0;
+    this.lastFinalPitch = 0;
+    this.lastFinalRoll = 0;
+    this.prevRollStuntActive = false;
+    this.prevPitchStuntActive = false;
+    this.smoothedLaneVel = 0;
+    this.wasMenuPreview = false;
+    this.centerPivot.quaternion.identity();
   }
 
   private syncAccentColors(): void {
@@ -1701,8 +1749,9 @@ export class YetiController {
         }
       }
 
-      this.bodyPivot.remove(this.proceduralRoot);
-      this.bodyPivot.add(this.glbGroup);
+      this.glbGroup.position.y = -CENTER_PIVOT_Y;
+      this.centerPivot.remove(this.proceduralRoot);
+      this.centerPivot.add(this.glbGroup);
       this.usingGlb = true;
       this.syncAccentColors();
       onSourceChange?.('glb');
@@ -1761,15 +1810,20 @@ export class YetiController {
     this.wasGrounded = groundedNow;
     this.lastVelocityY = velocityY;
 
+    // Smooth visual lane velocity to eliminate single-frame velocity spikes on lane taps
+    const clampedLaneVel = isMenuPreview ? 0 : THREE.MathUtils.clamp(laneVelocity, -34, 34);
+    this.smoothedLaneVel = THREE.MathUtils.damp(this.smoothedLaneVel, clampedLaneVel, 18, dt);
+    const visLaneVel = this.smoothedLaneVel;
+
     // Step the Dampened Harmonic Oscillator physics controller for all accessories & squash/stretch!
     const phys = this.springPhysics.step({
       dt,
       elapsed,
-      laneVelocity,
+      laneVelocity: visLaneVel,
       velocityY,
       forwardSpeed,
       isSliding: state === 'slide',
-      isFlying: starActive || state === 'fly',
+      isFlying: starActive || state === 'fly' || state === 'spaceFloat',
       isFlipping: flipProgress > 0 && flipProgress < 1,
       isMenuPreview,
       swordActive,
@@ -1798,15 +1852,32 @@ export class YetiController {
       this.mixer.update(dt * (state === 'run' ? 0.95 + speedRatio * 0.65 : 1));
     }
 
-    // Root body kinematics (shared across GLB & procedural rig)
+    // Decoupled base orientation (smoothly damped) + stunt overlays (exact eased modulo-2π spins)
     let targetBodyY = yPos;
-    let targetPitch = 0;
-    let targetRoll = THREE.MathUtils.clamp(-laneVelocity * 0.03, -0.4, 0.4);
-    let targetYaw = 0;
+    let targetBasePitch = 0;
+    let targetBaseRoll = THREE.MathUtils.clamp(-visLaneVel * 0.028, -0.34, 0.34);
+    let targetBaseYaw = THREE.MathUtils.clamp(-visLaneVel * 0.011, -0.14, 0.14);
+    let stuntPitch = 0;
+    let stuntRoll = 0;
+    let stuntYaw = 0;
     let targetScaleY = squashY;
     let targetScaleXZ = invSquashXZ;
 
+    const isStarFlying = state === 'fly' || starActive;
+    const barrelActive = !isMenuPreview && isStarFlying && flyBarrelProgress > 0 && flyBarrelProgress < 1;
+    const corkscrewActive = !isMenuPreview && isStarFlying && spinProgress > 0 && spinProgress < 1;
+    const rollStuntActive = barrelActive || corkscrewActive;
+    const pitchStuntActive =
+      !isMenuPreview &&
+      ((flipProgress > 0 && flipProgress < 1) ||
+        (isStarFlying && flyLoopProgress > 0 && flyLoopProgress < 1));
+
     if (isMenuPreview) {
+      if (!this.wasMenuPreview) {
+        this.baseYaw = Math.PI;
+        this.basePitch = 0;
+        this.baseRoll = 0;
+      }
       const emoteHop = this.emoteTimer > 0 ? Math.sin((this.emoteTimer / 0.78) * Math.PI) * 0.48 : 0;
       // Periodic playful showcase hop every ~7.2s so the waiting ground feels truly alive!
       const cycle7 = elapsed % 7.2;
@@ -1822,53 +1893,67 @@ export class YetiController {
             : Math.abs(Math.sin(elapsed * 2.9)) * 0.045;
       targetBodyY = idleFloat + emoteHop + microHop;
       // Expressive 3/4 character showcase pose with subtle rhythmic weight-shift lean
-      targetYaw =
+      targetBaseYaw =
         Math.PI +
         Math.sin(elapsed * 0.62) * 0.36 +
-        Math.sin(elapsed * 1.24) * 0.08 +
-        (this.emoteTimer > 0 ? (1 - this.emoteTimer / 0.78) * Math.PI * 2 : 0);
-      targetRoll = Math.sin(elapsed * 1.45) * 0.045;
-      targetPitch = microHop > 0 ? -microHop * 0.35 : 0;
+        Math.sin(elapsed * 1.24) * 0.08;
+      if (this.emoteTimer > 0) {
+        stuntYaw += easeInOutCubic(1 - this.emoteTimer / 0.78) * Math.PI * 2;
+      }
+      targetBaseRoll = Math.sin(elapsed * 1.45) * 0.045;
+      targetBasePitch = microHop > 0 ? -microHop * 0.35 : 0;
     } else {
+      if (this.wasMenuPreview) {
+        // Snap cleanly from menu showcase facing to forward track orientation
+        this.baseYaw = 0;
+        this.basePitch = 0;
+        this.baseRoll = 0;
+        this.smoothedLaneVel = 0;
+        this.prevRollStuntActive = false;
+        this.prevPitchStuntActive = false;
+      }
+
       if (state === 'slide') {
         // Neon Slime pancakes flatter & wider; others crouch sleek & low
         targetScaleY = charId === 'neon_slime' ? 0.44 : 0.54;
         targetScaleXZ = charId === 'neon_slime' ? 1.38 : 1.18;
-        targetPitch = charId === 'void_shadow' ? 0.32 : 0.48;
+        targetBasePitch = charId === 'void_shadow' ? 0.32 : 0.48;
       } else if (state === 'worldSlide') {
         // Carving low down the curved Snow / Magma / Slime / Blackhole half-pipe chute!
-        targetPitch = 0.16;
-        targetRoll = THREE.MathUtils.clamp(-laneVelocity * 0.048, -0.52, 0.52);
+        targetBasePitch = 0.16;
+        targetBaseRoll = THREE.MathUtils.clamp(-visLaneVel * 0.046, -0.5, 0.5);
+        targetBaseYaw = THREE.MathUtils.clamp(-visLaneVel * 0.018, -0.22, 0.22);
       } else if (state === 'spaceFloat') {
-        // Weightless Zero-G cosmic drift in Cyborg Space!
+        // Weightless Zero-G cosmic drift in Cyborg Space with silky directional bank & yaw carve!
         targetBodyY = yPos + Math.sin(elapsed * 2.8) * 0.14;
-        targetPitch = -0.22 + Math.sin(elapsed * 2.1) * 0.09;
-        targetRoll = THREE.MathUtils.clamp(-laneVelocity * 0.042, -0.45, 0.45) + Math.sin(elapsed * 1.4) * 0.08;
-      } else if (state === 'fly' || starActive) {
+        targetBasePitch = -0.26 + Math.sin(elapsed * 2.1) * 0.08;
+        targetBaseRoll =
+          THREE.MathUtils.clamp(-visLaneVel * 0.044, -0.48, 0.48) + Math.sin(elapsed * 1.4) * 0.06;
+        targetBaseYaw = THREE.MathUtils.clamp(-visLaneVel * 0.022, -0.26, 0.26);
+      } else if (isStarFlying) {
         const swoopDip = flySwoopProgress > 0 ? Math.sin(flySwoopProgress * Math.PI) * -2.1 : 0;
         const loopLift = flyLoopProgress > 0 ? Math.sin(flyLoopProgress * Math.PI) * 1.45 : 0;
-        targetBodyY = yPos + Math.sin(elapsed * 7.5) * 0.2 + swoopDip + loopLift;
-        targetPitch = -0.38;
+        targetBodyY = yPos + Math.sin(elapsed * 7.5) * 0.14 + swoopDip + loopLift;
+        targetBasePitch = -0.38;
         if (flySwoopProgress > 0) {
-          targetPitch += Math.sin(flySwoopProgress * Math.PI * 2) * 0.48;
+          targetBasePitch += Math.sin(flySwoopProgress * Math.PI * 2) * 0.46;
         }
-        targetRoll = THREE.MathUtils.clamp(-laneVelocity * 0.05, -0.52, 0.52);
 
-        // Full 360° Aerial Barrel Roll!
-        if (flyBarrelProgress > 0 && flyBarrelProgress < 1) {
-          targetRoll += -flyBarrelDir * flyBarrelProgress * Math.PI * 2;
-        }
-        // Full 360° Sky Loop-de-Loop!
+        // Clean, subtle aerodynamic glide bank when changing lanes while flying (no barrel roll stunt)
+        targetBaseRoll = THREE.MathUtils.clamp(-visLaneVel * 0.02, -0.22, 0.22);
+        targetBaseYaw = THREE.MathUtils.clamp(-visLaneVel * 0.01, -0.12, 0.12);
+
+        // Smoothly eased 360° Sky Loop-de-Loop (triggered only by Jump while flying)
         if (flyLoopProgress > 0 && flyLoopProgress < 1) {
-          targetPitch += flyLoopProgress * Math.PI * 2;
+          stuntPitch += easeInOutCubic(flyLoopProgress) * Math.PI * 2;
         }
       }
 
       // Grounded double-jump Backflip (unique spin twist on Inferno Blaze!)
       if (flipProgress > 0 && flipProgress < 1) {
-        targetPitch += flipProgress * Math.PI * 2;
+        stuntPitch += easeInOutCubic(flipProgress) * Math.PI * 2;
         if (charId === 'inferno_blaze') {
-          targetYaw += flipProgress * Math.PI * 2; // Blazing corkscrew torpedo backflip!
+          stuntYaw += easeInOutCubic(flipProgress) * Math.PI * 2; // Blazing corkscrew torpedo backflip!
         } else if (charId === 'neon_slime') {
           const stretch = Math.sin(flipProgress * Math.PI) * 0.25;
           targetScaleY += stretch;
@@ -1876,40 +1961,56 @@ export class YetiController {
         }
       }
 
-      // Tail-Whip Spin (or Meteor Corkscrew while flying!)
+      // Tail-Whip Spin on ground/air, or true Longitudinal Meteor Corkscrew while Star Flying!
       if (spinProgress > 0 && spinProgress < 1) {
-        const turns = starActive ? 2 : 1;
-        targetYaw += spinProgress * Math.PI * 2 * turns;
+        if (isStarFlying) {
+          stuntRoll += easeInOutCubic(spinProgress) * Math.PI * 4;
+        } else {
+          stuntYaw += easeInOutCubic(spinProgress) * Math.PI * 2;
+        }
       }
 
       // Combo Hit #3 (index 2): Explosive 360° Full-Body Whirlwind Spin Cleave!
       if (slashProgress > 0 && slashProgress < 1 && slashComboIndex % 3 === 2) {
         const wind = THREE.MathUtils.clamp((slashProgress - 0.14) / 0.72, 0, 1);
         const easedSpin = 1 - Math.pow(1 - wind, 3);
-        targetYaw += easedSpin * Math.PI * 2;
+        stuntYaw += easedSpin * Math.PI * 2;
       }
 
       if (stumbleProgress > 0 && stumbleProgress < 1) {
-        targetPitch += Math.sin(stumbleProgress * Math.PI * 3) * 0.28;
-        targetRoll += Math.sin(stumbleProgress * Math.PI * 4) * 0.32;
+        targetBasePitch += Math.sin(stumbleProgress * Math.PI * 3) * 0.28;
+        targetBaseRoll += Math.sin(stumbleProgress * Math.PI * 4) * 0.32;
       }
     }
+    this.wasMenuPreview = isMenuPreview;
+
+    // Seamless shortest-arc angle handoff when any 360° stunt finishes OR is cancelled by a rapid lane reversal
+    if (this.prevRollStuntActive && !rollStuntActive) {
+      this.baseRoll = wrapAngleRad(this.lastFinalRoll);
+    }
+    if (this.prevPitchStuntActive && !pitchStuntActive) {
+      this.basePitch = wrapAngleRad(this.lastFinalPitch);
+    }
+    this.prevRollStuntActive = rollStuntActive;
+    this.prevPitchStuntActive = pitchStuntActive;
+
+    this.basePitch = THREE.MathUtils.damp(this.basePitch, targetBasePitch, 16, dt);
+    this.baseRoll = THREE.MathUtils.damp(this.baseRoll, targetBaseRoll, 15, dt);
+    this.baseYaw = THREE.MathUtils.damp(this.baseYaw, targetBaseYaw, isMenuPreview ? 8 : 16, dt);
+
+    const finalPitch = this.basePitch + stuntPitch;
+    const finalRoll = this.baseRoll + stuntRoll;
+    const finalYaw = this.baseYaw + stuntYaw;
+    this.lastFinalPitch = finalPitch;
+    this.lastFinalRoll = finalRoll;
 
     this.bodyPivot.position.y = targetBodyY;
-    const snapRotation =
-      (flipProgress > 0 && flipProgress < 1) ||
-      (flyLoopProgress > 0 && flyLoopProgress < 1) ||
-      (flyBarrelProgress > 0 && flyBarrelProgress < 1);
-    this.bodyPivot.rotation.x = snapRotation
-      ? targetPitch
-      : THREE.MathUtils.damp(this.bodyPivot.rotation.x, targetPitch, 18, dt);
-    this.bodyPivot.rotation.z =
-      flyBarrelProgress > 0 && flyBarrelProgress < 1
-        ? targetRoll
-        : THREE.MathUtils.damp(this.bodyPivot.rotation.z, targetRoll, 16, dt);
-    this.bodyPivot.rotation.y = isMenuPreview
-      ? THREE.MathUtils.damp(this.bodyPivot.rotation.y, targetYaw, 8, dt)
-      : targetYaw;
+    // Compose around center-of-mass pivot: Yaw (lane carve) * Roll (longitudinal flight axis) * Pitch (forward lean)
+    _qPitch.setFromAxisAngle(_axisX, finalPitch);
+    _qRoll.setFromAxisAngle(_axisZ, finalRoll);
+    _qYaw.setFromAxisAngle(_axisY, finalYaw);
+    this.centerPivot.quaternion.copy(_qYaw).multiply(_qRoll).multiply(_qPitch);
+
     this.bodyPivot.scale.set(
       THREE.MathUtils.damp(this.bodyPivot.scale.x, targetScaleXZ, 18, dt),
       THREE.MathUtils.damp(this.bodyPivot.scale.y, targetScaleY, 18, dt),
@@ -1922,7 +2023,7 @@ export class YetiController {
         elapsed,
         state,
         speedRatio,
-        laneVelocity,
+        laneVelocity: visLaneVel,
         velocityY,
         flipProgress,
         slashProgress,
@@ -2006,6 +2107,7 @@ export class YetiController {
     if (spinProgress > 0 && spinProgress < 1) {
       this.spinRingMesh.visible = true;
       this.spinRingMat.opacity = Math.sin(spinProgress * Math.PI) * 0.85;
+      this.spinRingMesh.rotation.x = starActive ? 0 : -Math.PI / 2;
       this.spinRingMesh.rotation.z = spinProgress * Math.PI * 5;
       this.spinRingMesh.scale.setScalar(0.95 + spinProgress * (starActive ? 0.85 : 0.55));
     } else {
@@ -2081,13 +2183,13 @@ export class YetiController {
       j.chest.rotation.set(0, -sL * 0.14, 0);
       j.head.rotation.set(
         -0.12 - speedRatio * 0.08 + headLag,
-        sL * 0.14 + THREE.MathUtils.clamp(laneVelocity * 0.022, -0.25, 0.25),
+        sL * 0.14 + THREE.MathUtils.clamp(-laneVelocity * 0.022, -0.25, 0.25),
         0,
       );
 
-      j.leftHip.rotation.x = sL * 0.96 - 0.1;
+      j.leftHip.rotation.set(sL * 0.96 - 0.1, 0, 0);
       j.leftKnee.rotation.x = Math.max(0.08, -cL * 1.15 + 0.35);
-      j.rightHip.rotation.x = sR * 0.96 - 0.1;
+      j.rightHip.rotation.set(sR * 0.96 - 0.1, 0, 0);
       j.rightKnee.rotation.x = Math.max(0.08, -cR * 1.15 + 0.35);
 
       // Arms pump freely OUTSIDE the torso (negative Z = left outward, positive Z = right outward!)
@@ -2110,6 +2212,10 @@ export class YetiController {
       j.spine.rotation.set((isFlipping ? 0.35 : 0.12) + airTilt, 0, 0);
       j.chest.rotation.set(0, 0, 0);
       j.head.rotation.set(-0.1 + headLag, 0, 0);
+      j.leftHip.rotation.y = 0;
+      j.leftHip.rotation.z = 0;
+      j.rightHip.rotation.y = 0;
+      j.rightHip.rotation.z = 0;
 
       // Character-unique Jump & Backflip poses with free outward arm clearance!
       if (charId === 'og_lofi') {
@@ -2195,36 +2301,92 @@ export class YetiController {
         j.rightElbow.rotation.set(-0.4, 0, 0.06);
       }
     } else if (state === 'fly') {
-      j.hips.position.y = 0.96;
-      j.hips.rotation.set(0, 0, 0);
-      j.spine.rotation.set(0.32 + (flyLoopProgress > 0 ? 0.25 : 0), 0, 0);
-      j.chest.rotation.set(0.12, 0, 0);
-      j.head.rotation.set(-0.32 + headLag, 0, 0);
-
-      const barrelTuck = flyBarrelProgress > 0 ? Math.sin(flyBarrelProgress * Math.PI) : 0;
+      // Clean, composed flight pose with gentle directional lean during lane changes
+      const carve = THREE.MathUtils.clamp(laneVelocity * 0.018, -0.22, 0.22);
+      const barrelTuck = 0;
       const swoopTuck = flySwoopProgress > 0 ? Math.sin(flySwoopProgress * Math.PI) : 0;
+      const dampRate = 15;
+
+      j.hips.position.y = THREE.MathUtils.damp(j.hips.position.y, 0.96, dampRate, dt);
+      j.hips.rotation.set(
+        THREE.MathUtils.damp(j.hips.rotation.x, 0, dampRate, dt),
+        THREE.MathUtils.damp(j.hips.rotation.y, -carve * 0.18, dampRate, dt),
+        THREE.MathUtils.damp(j.hips.rotation.z, carve * 0.12, dampRate, dt),
+      );
+      j.spine.rotation.set(
+        THREE.MathUtils.damp(j.spine.rotation.x, 0.32 + (flyLoopProgress > 0 ? 0.22 : 0), dampRate, dt),
+        THREE.MathUtils.damp(j.spine.rotation.y, -carve * 0.16, dampRate, dt),
+        THREE.MathUtils.damp(j.spine.rotation.z, carve * 0.18, dampRate, dt),
+      );
+      j.chest.rotation.set(
+        THREE.MathUtils.damp(j.chest.rotation.x, 0.1, dampRate, dt),
+        THREE.MathUtils.damp(j.chest.rotation.y, -carve * 0.14, dampRate, dt),
+        THREE.MathUtils.damp(j.chest.rotation.z, carve * 0.14, dampRate, dt),
+      );
+      j.head.rotation.set(
+        THREE.MathUtils.damp(j.head.rotation.x, -0.32 + headLag * 0.65, dampRate, dt),
+        THREE.MathUtils.damp(j.head.rotation.y, -carve * 0.4, dampRate, dt),
+        THREE.MathUtils.damp(j.head.rotation.z, -carve * 0.1, dampRate, dt),
+      );
+
+      let targetLShX: number;
+      let targetLShZ: number;
+      let targetRShX: number;
+      let targetRShZ: number;
+      let targetElbX = -0.2;
 
       if (charId === 'inferno_blaze' || charId === 'void_shadow') {
-        j.leftShoulder.rotation.set(0.75 + swoopTuck * 0.4, 0, -0.58 + barrelTuck * 0.22);
-        j.leftElbow.rotation.set(-0.2, 0, -0.06);
-        j.rightShoulder.rotation.set(0.75 + swoopTuck * 0.4, 0, 0.58 - barrelTuck * 0.22);
-        j.rightElbow.rotation.set(-0.2, 0, 0.06);
+        targetLShX = 0.78 + swoopTuck * 0.38 - carve * 0.22;
+        targetLShZ = -0.58 + barrelTuck * 0.24 + carve * 0.14;
+        targetRShX = 0.78 + swoopTuck * 0.38 + carve * 0.22;
+        targetRShZ = 0.58 - barrelTuck * 0.24 + carve * 0.14;
       } else if (charId === 'half_cyborg') {
-        j.leftShoulder.rotation.set(0.55, 0, -0.52 + barrelTuck * 0.18);
-        j.leftElbow.rotation.set(-0.15, 0, -0.06);
-        j.rightShoulder.rotation.set(-1.65, 0, 0.36);
-        j.rightElbow.rotation.set(-0.15, 0, 0.06);
+        targetLShX = 0.56 - carve * 0.2;
+        targetLShZ = -0.52 + barrelTuck * 0.2 + carve * 0.14;
+        targetRShX = -1.62 + swoopTuck * 0.35 + carve * 0.16;
+        targetRShZ = 0.38 - barrelTuck * 0.14 + carve * 0.12;
+        targetElbX = -0.16;
       } else {
-        j.leftShoulder.rotation.set(-1.6 + swoopTuck * 0.5, 0, -0.48 + barrelTuck * 0.2);
-        j.leftElbow.rotation.set(-0.2, 0, -0.06);
-        j.rightShoulder.rotation.set(-1.6 + swoopTuck * 0.5, 0, 0.48 - barrelTuck * 0.2);
-        j.rightElbow.rotation.set(-0.2, 0, 0.06);
+        targetLShX = -1.58 + swoopTuck * 0.45 - carve * 0.2;
+        targetLShZ = -0.5 + barrelTuck * 0.22 + carve * 0.14;
+        targetRShX = -1.58 + swoopTuck * 0.45 + carve * 0.2;
+        targetRShZ = 0.5 - barrelTuck * 0.22 + carve * 0.14;
       }
 
-      j.leftHip.rotation.x = 0.32 + Math.sin(elapsed * 8) * 0.14;
-      j.leftKnee.rotation.x = 0.28 + barrelTuck * 0.55;
-      j.rightHip.rotation.x = 0.32 - Math.sin(elapsed * 8) * 0.14;
-      j.rightKnee.rotation.x = 0.28 + barrelTuck * 0.55;
+      j.leftShoulder.rotation.set(
+        THREE.MathUtils.damp(j.leftShoulder.rotation.x, targetLShX, dampRate, dt),
+        THREE.MathUtils.damp(j.leftShoulder.rotation.y, 0, dampRate, dt),
+        THREE.MathUtils.damp(j.leftShoulder.rotation.z, targetLShZ, dampRate, dt),
+      );
+      j.leftElbow.rotation.set(
+        THREE.MathUtils.damp(j.leftElbow.rotation.x, targetElbX - barrelTuck * 0.22, dampRate, dt),
+        0,
+        -0.06,
+      );
+      j.rightShoulder.rotation.set(
+        THREE.MathUtils.damp(j.rightShoulder.rotation.x, targetRShX, dampRate, dt),
+        THREE.MathUtils.damp(j.rightShoulder.rotation.y, 0, dampRate, dt),
+        THREE.MathUtils.damp(j.rightShoulder.rotation.z, targetRShZ, dampRate, dt),
+      );
+      j.rightElbow.rotation.set(
+        THREE.MathUtils.damp(j.rightElbow.rotation.x, targetElbX - barrelTuck * 0.22, dampRate, dt),
+        0,
+        0.06,
+      );
+
+      const legWave = Math.sin(elapsed * 7.5) * (0.12 * (1 - barrelTuck * 0.65));
+      j.leftHip.rotation.set(
+        THREE.MathUtils.damp(j.leftHip.rotation.x, 0.34 + legWave, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.leftHip.rotation.z, -0.05 - carve * 0.22, dampRate, dt),
+      );
+      j.leftKnee.rotation.x = THREE.MathUtils.damp(j.leftKnee.rotation.x, 0.24 + barrelTuck * 0.42, dampRate, dt);
+      j.rightHip.rotation.set(
+        THREE.MathUtils.damp(j.rightHip.rotation.x, 0.34 - legWave, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.rightHip.rotation.z, 0.05 - carve * 0.22, dampRate, dt),
+      );
+      j.rightKnee.rotation.x = THREE.MathUtils.damp(j.rightKnee.rotation.x, 0.24 + barrelTuck * 0.42, dampRate, dt);
     } else if (state === 'worldSlide') {
       // Dynamic carving snowboard / chute-surf crouch with arms stretched wide outside torso!
       const carve = THREE.MathUtils.clamp(laneVelocity * 0.04, -0.36, 0.36);
@@ -2233,7 +2395,7 @@ export class YetiController {
       j.hips.rotation.set(0, 0.52 + carve * 0.35, -carve * 0.45);
       j.spine.rotation.set(0.24, -0.22, -carve * 0.3);
       j.chest.rotation.set(0.08, -0.18, 0);
-      j.head.rotation.set(-0.18 + headLag, -0.2 + carve * 0.4, 0);
+      j.head.rotation.set(-0.18 + headLag, -0.2 - carve * 0.4, 0);
 
       j.leftHip.rotation.set(-0.62, 0, -0.12);
       j.leftKnee.rotation.x = 0.95;
@@ -2245,24 +2407,59 @@ export class YetiController {
       j.rightShoulder.rotation.set(-0.25 - bump, 0, 0.92 + carve * 0.35);
       j.rightElbow.rotation.set(-0.32, 0, 0.08);
     } else if (state === 'spaceFloat') {
-      // Weightless Zero-G cosmic drift pose with arms floating freely outward!
+      // Weightless Zero-G cosmic drift pose that banks & steers smoothly during lane switches!
       const drift = Math.sin(elapsed * 2.4);
       const drift2 = Math.cos(elapsed * 1.9);
-      j.hips.position.y = 0.96 + drift * 0.05;
-      j.hips.rotation.set(0, drift2 * 0.14, drift * 0.08);
-      j.spine.rotation.set(0.16 + drift * 0.08, 0, -drift * 0.06);
-      j.chest.rotation.set(0.06, 0, 0);
-      j.head.rotation.set(-0.14 + headLag, drift2 * 0.15, 0);
+      const carve = THREE.MathUtils.clamp(laneVelocity * 0.036, -0.42, 0.42);
+      const dampRate = 12;
 
-      j.leftHip.rotation.x = 0.36 + drift * 0.24;
-      j.leftKnee.rotation.x = 0.48 - drift2 * 0.22;
-      j.rightHip.rotation.x = 0.14 - drift * 0.24;
-      j.rightKnee.rotation.x = 0.62 + drift2 * 0.22;
+      j.hips.position.y = THREE.MathUtils.damp(j.hips.position.y, 0.96 + drift * 0.05, dampRate, dt);
+      j.hips.rotation.set(
+        THREE.MathUtils.damp(j.hips.rotation.x, 0, dampRate, dt),
+        THREE.MathUtils.damp(j.hips.rotation.y, drift2 * 0.12 - carve * 0.24, dampRate, dt),
+        THREE.MathUtils.damp(j.hips.rotation.z, drift * 0.07 + carve * 0.18, dampRate, dt),
+      );
+      j.spine.rotation.set(
+        THREE.MathUtils.damp(j.spine.rotation.x, 0.18 + drift * 0.07, dampRate, dt),
+        THREE.MathUtils.damp(j.spine.rotation.y, -carve * 0.2, dampRate, dt),
+        THREE.MathUtils.damp(j.spine.rotation.z, -drift * 0.05 + carve * 0.24, dampRate, dt),
+      );
+      j.chest.rotation.set(
+        THREE.MathUtils.damp(j.chest.rotation.x, 0.06, dampRate, dt),
+        THREE.MathUtils.damp(j.chest.rotation.y, -carve * 0.16, dampRate, dt),
+        THREE.MathUtils.damp(j.chest.rotation.z, carve * 0.14, dampRate, dt),
+      );
+      j.head.rotation.set(
+        THREE.MathUtils.damp(j.head.rotation.x, -0.16 + headLag * 0.8, dampRate, dt),
+        THREE.MathUtils.damp(j.head.rotation.y, drift2 * 0.12 - carve * 0.52, dampRate, dt),
+        THREE.MathUtils.damp(j.head.rotation.z, -carve * 0.14, dampRate, dt),
+      );
 
-      j.leftShoulder.rotation.set(-0.48 + drift2 * 0.25, 0, -0.76 - drift * 0.18);
-      j.leftElbow.rotation.set(-0.42, 0, -0.08);
-      j.rightShoulder.rotation.set(-0.48 - drift2 * 0.25, 0, 0.76 + drift * 0.18);
-      j.rightElbow.rotation.set(-0.42, 0, 0.08);
+      j.leftHip.rotation.set(
+        THREE.MathUtils.damp(j.leftHip.rotation.x, 0.34 + drift * 0.22, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.leftHip.rotation.z, -0.06 - carve * 0.24, dampRate, dt),
+      );
+      j.leftKnee.rotation.x = THREE.MathUtils.damp(j.leftKnee.rotation.x, 0.46 - drift2 * 0.2, dampRate, dt);
+      j.rightHip.rotation.set(
+        THREE.MathUtils.damp(j.rightHip.rotation.x, 0.16 - drift * 0.22, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.rightHip.rotation.z, 0.06 - carve * 0.24, dampRate, dt),
+      );
+      j.rightKnee.rotation.x = THREE.MathUtils.damp(j.rightKnee.rotation.x, 0.58 + drift2 * 0.2, dampRate, dt);
+
+      j.leftShoulder.rotation.set(
+        THREE.MathUtils.damp(j.leftShoulder.rotation.x, -0.48 + drift2 * 0.22 - carve * 0.22, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.leftShoulder.rotation.z, -0.76 - drift * 0.16 + carve * 0.2, dampRate, dt),
+      );
+      j.leftElbow.rotation.set(THREE.MathUtils.damp(j.leftElbow.rotation.x, -0.4, dampRate, dt), 0, -0.08);
+      j.rightShoulder.rotation.set(
+        THREE.MathUtils.damp(j.rightShoulder.rotation.x, -0.48 - drift2 * 0.22 + carve * 0.22, dampRate, dt),
+        0,
+        THREE.MathUtils.damp(j.rightShoulder.rotation.z, 0.76 + drift * 0.16 + carve * 0.2, dampRate, dt),
+      );
+      j.rightElbow.rotation.set(THREE.MathUtils.damp(j.rightElbow.rotation.x, -0.4, dampRate, dt), 0, 0.08);
     }
 
     // 3-Phase (Anticipation -> Explosive Strike Snap -> Follow-Through), 3-Hit Combo Sword Swings!

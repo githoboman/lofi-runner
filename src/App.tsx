@@ -29,14 +29,12 @@ import {
 import { StoreOverlay } from './components/StoreOverlay';
 import { Web3HubOverlay } from './components/Web3HubOverlay';
 import {
-  completeGoogleRedirectSignIn,
   fetchDailyTopRuns,
   isInEmbeddedIframe,
   loadAndMergeCloudProfile,
   recordCloudReceipt,
   recordDailyRun,
   signInWithGoogle,
-  signInWithGoogleRedirect,
   signOutGoogle,
   subscribeToAuth,
   syncCloudProfile,
@@ -168,10 +166,10 @@ export default function App() {
   // Google Account & Cloud Sync state (no forced wallet connections!)
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [account, setAccount] = useState<GoogleAccountProfile | null>(null);
-  const [authReady, setAuthReady] = useState(false);
   const [suiBalanceFormatted, setSuiBalanceFormatted] = useState<string | null>(null);
   const [web3Busy, setWeb3Busy] = useState<string | null>(null);
   const [web3Status, setWeb3Status] = useState<string | null>(null);
+  const authInFlightRef = useRef(false);
   const [dailyRuns, setDailyRuns] = useState<DailyLeaderboardEntry[]>([]);
   const [dailyRunsLoading, setDailyRunsLoading] = useState(false);
   const [dailyRunsError, setDailyRunsError] = useState<string | null>(null);
@@ -214,18 +212,9 @@ export default function App() {
 
   // Subscribe to Firebase Google Auth state across desktop & mobile sessions
   useEffect(() => {
-    void completeGoogleRedirectSignIn().then((redirectUser) => {
-      if (redirectUser) {
-        setWeb3Status(
-          `Signed in as ${redirectUser.displayName || redirectUser.email || 'Google Player'}. Progress synced.`,
-        );
-      }
-    });
-
     const unsubscribe = subscribeToAuth((user) => {
       setFirebaseUser(user);
       setAccount(user ? toGoogleAccountProfile(user) : null);
-      setAuthReady(true);
 
       if (user) {
         loadAndMergeCloudProfile(user, saveRef.current)
@@ -337,7 +326,11 @@ export default function App() {
 
     engineRef.current = engine;
 
-    const unlockOnGesture = () => {
+    const unlockOnGesture = (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest?.('[data-auth-trigger="true"]')) {
+        return;
+      }
       engine.unlockAudio();
     };
     window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
@@ -539,24 +532,31 @@ export default function App() {
     [updateSave],
   );
 
-  // Google Sign-In & On-Demand Sui Rewards handlers (desktop & mobile popup + redirect fallback)
+  // Google Sign-In handler (direct signInWithPopup with gesture preservation & lock-safe timeout)
   const handleSignInGoogle = useCallback(() => {
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
     setWeb3Busy('google_auth');
     setWeb3Status(null);
-    // Call signInWithGoogle synchronously inside the tap/click event stack so mobile Safari/Chrome
-    // preserves the user-activation token for Google OAuth popups.
+
+    // Safety timer prevents permanent button lockout if an embedded WebView silently drops the popup
+    const safetyUnlockTimer = window.setTimeout(() => {
+      if (authInFlightRef.current) {
+        authInFlightRef.current = false;
+        setWeb3Busy((cur) => (cur === 'google_auth' ? null : cur));
+      }
+    }, 35_000);
+
+    // Call signInWithGoogle synchronously inside the click event stack so iOS Safari / Android Chrome
+    // preserves the user-activation gesture required for the Google OAuth popup.
     signInWithGoogle()
-      .then(({ user, redirected }) => {
-        if (redirected) {
-          setWeb3Status('Redirecting to Google Sign-In...');
-          return;
-        }
-        if (user) {
-          setWeb3Status(
-            `Signed in as ${user.displayName || user.email || 'Google Player'}. Progress synced.`,
-          );
-          engineRef.current?.audio.play('uiClick');
-        }
+      .then((user) => {
+        setFirebaseUser(user);
+        setAccount(toGoogleAccountProfile(user));
+        setWeb3Status(
+          `Signed in as ${user.displayName || user.email || 'Google Player'}. Progress synced.`,
+        );
+        engineRef.current?.audio.play('uiClick');
       })
       .catch((err) => {
         const code = (err as { code?: string })?.code ?? '';
@@ -564,33 +564,33 @@ export default function App() {
         if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
           setWeb3Status(
             inIframe
-              ? 'Sign-in window closed. On phones, open the app directly in Chrome or Safari if pop-ups close automatically.'
-              : 'Google sign-in canceled. Tap "Sign in with Google" or use full-page sign-in below.',
+              ? 'Sign-in window closed. On phones, open the app in Chrome or Safari if pop-ups close inside the preview.'
+              : 'Google sign-in window was closed. Tap Sign In again to retry.',
           );
         } else if (code === 'auth/popup-blocked') {
           setWeb3Status(
             inIframe
-              ? 'Your mobile browser blocked the pop-up inside this preview. Open the link directly in Safari/Chrome or allow pop-ups.'
-              : 'Pop-up was blocked by your mobile browser. Tap "Use Full-Page Sign-In" to continue.',
+              ? 'Pop-up blocked inside this preview. Tap "Open in New Tab" or allow pop-ups in your browser.'
+              : 'Pop-up was blocked by your browser. Allow pop-ups for this site and tap Sign In again.',
           );
         } else if (code === 'auth/unauthorized-domain') {
           setWeb3Status('This preview URL is not yet authorized for Google Sign-In in Firebase Auth.');
+        } else if (code === 'auth/operation-not-supported-in-this-environment') {
+          setWeb3Status('Google Sign-In is blocked by this in-app browser or WebView. Open the link in Safari or Chrome.');
+        } else if (code === 'auth/network-request-failed') {
+          setWeb3Status('Network error during Google Sign-In. Check your connection and try again.');
         } else {
-          setWeb3Status(err instanceof Error ? err.message : 'Unable to sign in with Google right now.');
+          const detail = code ? ` (${code})` : '';
+          setWeb3Status(
+            `${err instanceof Error ? err.message : 'Unable to sign in with Google right now.'}${detail}`,
+          );
         }
       })
       .finally(() => {
+        window.clearTimeout(safetyUnlockTimer);
+        authInFlightRef.current = false;
         setWeb3Busy(null);
       });
-  }, []);
-
-  const handleSignInGoogleRedirect = useCallback(() => {
-    setWeb3Busy('google_auth');
-    setWeb3Status('Opening Google Sign-In...');
-    signInWithGoogleRedirect().catch((err) => {
-      setWeb3Status(err instanceof Error ? err.message : 'Unable to start Google Sign-In.');
-      setWeb3Busy(null);
-    });
   }, []);
 
   const handleSignOutGoogle = useCallback(async () => {
@@ -1043,7 +1043,8 @@ export default function App() {
                 ) : (
                   <button
                     type="button"
-                    disabled={!authReady || web3Busy !== null}
+                    data-auth-trigger="true"
+                    disabled={web3Busy === 'google_auth'}
                     onClick={handleSignInGoogle}
                     className="flex h-9 items-center gap-1 rounded-lg bg-white px-2.5 text-[11px] font-bold text-slate-900 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap touch-manipulation"
                   >
@@ -1102,7 +1103,8 @@ export default function App() {
               ) : (
                 <button
                   type="button"
-                  disabled={!authReady || web3Busy !== null}
+                  data-auth-trigger="true"
+                  disabled={web3Busy === 'google_auth'}
                   onClick={handleSignInGoogle}
                   className="hidden sm:flex items-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[36px]"
                 >
@@ -1135,25 +1137,25 @@ export default function App() {
             </div>
           </header>
 
-          {/* Visible Google Auth Status / Mobile Fallback Banner on Menu Screen */}
+          {/* Visible Google Auth Status Banner on Menu Screen */}
           {web3Status && (
-            <div className="pointer-events-auto mx-auto mt-2 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-[#0c1220]/95 px-3 py-2 text-xs text-sky-100 shadow-lg">
-              <span className="flex-1 min-w-[160px]">{web3Status}</span>
+            <div className="pointer-events-auto mx-auto mt-2 flex w-full max-w-[340px] sm:max-w-2xl flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-[#0c1220]/95 px-2.5 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs text-sky-100 shadow-lg">
+              <span className="flex-1 min-w-[140px] leading-snug">{web3Status}</span>
               <div className="flex items-center gap-1.5 shrink-0">
-                {!account && !isInEmbeddedIframe() && (
-                  <button
-                    type="button"
-                    disabled={web3Busy !== null}
-                    onClick={handleSignInGoogleRedirect}
-                    className="rounded-lg bg-sky-400 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation"
+                {!account && isInEmbeddedIframe() && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-lg bg-sky-400 px-2 py-1 sm:px-2.5 sm:py-1.5 text-[11px] font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation"
                   >
-                    Use Full-Page Sign-In
-                  </button>
+                    Open in New Tab
+                  </a>
                 )}
                 <button
                   type="button"
                   onClick={() => setWeb3Status(null)}
-                  className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation"
+                  className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation"
                 >
                   Dismiss
                 </button>
@@ -1386,7 +1388,6 @@ export default function App() {
         <Web3HubOverlay
           save={save}
           account={account}
-          authReady={authReady}
           suiBalanceFormatted={suiBalanceFormatted}
           busyAction={web3Busy}
           statusMessage={web3Status}
@@ -1396,7 +1397,6 @@ export default function App() {
           onRefreshDailyRuns={refreshDailyRuns}
           onClose={handleGoMenu}
           onSignInGoogle={handleSignInGoogle}
-          onSignInGoogleRedirect={handleSignInGoogleRedirect}
           onSignOutGoogle={handleSignOutGoogle}
           onSwitchNetwork={handleSwitchNetwork}
           onSaveSuiIdentifier={handleSaveSuiIdentifier}
@@ -1409,8 +1409,8 @@ export default function App() {
 
       {/* ==================== SETTINGS SCREEN ==================== */}
       {screen === 'settings' && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/75 p-3 sm:p-4">
-          <div className="w-full max-w-md max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-4 sm:p-6 shadow-2xl">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/75 p-4">
+          <div className="w-full max-w-[330px] sm:max-w-md max-h-[78dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-3.5 sm:p-6 shadow-2xl">
             <div className="flex items-center justify-between pb-4 border-b border-white/10">
               <h2 className="font-[var(--font-display)] text-xl font-bold text-white">Settings</h2>
               <button
@@ -1790,10 +1790,10 @@ export default function App() {
                 {hud.starRemaining > 0 ? (
                   <>
                     <span className="hidden sm:inline">
-                      A/D Barrel Roll · Space/W Sky Loop · S/↓ Sky Swoop · X Star Corkscrew
+                      A/D Move Lanes · Space/W Sky Loop · S/↓ Sky Swoop · X Star Corkscrew
                     </span>
                     <span className="sm:hidden">
-                      Swipe Barrel Roll / Loop / Swoop · Tap Corkscrew
+                      Swipe Move / Loop / Swoop · Tap Corkscrew
                     </span>
                   </>
                 ) : (
@@ -1829,32 +1829,32 @@ export default function App() {
       {/* ==================== PAUSE MODAL ==================== */}
       {screen === 'paused' && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060a14]/75 p-4">
-          <div className="w-full max-w-xs max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-5 sm:p-6 text-center shadow-2xl">
-            <h2 className="font-[var(--font-display)] text-2xl font-extrabold text-white">
+          <div className="w-full max-w-[268px] sm:max-w-xs max-h-[78dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-4 sm:p-6 text-center shadow-2xl">
+            <h2 className="font-[var(--font-display)] text-xl sm:text-2xl font-extrabold text-white">
               Paused
             </h2>
             <p className="mt-1 text-xs text-slate-400">
               {activeRunChar.name} · {hud.sceneName} · {hud.distance.toLocaleString()}m
             </p>
-            <div className="mt-5 flex flex-col gap-2.5">
+            <div className="mt-4 sm:mt-5 flex flex-col gap-2 sm:gap-2.5">
               <button
                 type="button"
                 onClick={handleTogglePause}
-                className="rounded-xl bg-sky-400 py-3 text-sm font-bold text-slate-950 hover:bg-sky-300 cursor-pointer touch-manipulation"
+                className="rounded-xl bg-sky-400 py-2.5 sm:py-3 text-sm font-bold text-slate-950 hover:bg-sky-300 cursor-pointer touch-manipulation"
               >
                 Resume Run
               </button>
               <button
                 type="button"
                 onClick={handleStartGame}
-                className="rounded-xl border border-white/14 bg-white/5 py-3 text-sm font-semibold text-white hover:bg-white/10 cursor-pointer touch-manipulation"
+                className="rounded-xl border border-white/14 bg-white/5 py-2.5 sm:py-3 text-sm font-semibold text-white hover:bg-white/10 cursor-pointer touch-manipulation"
               >
                 Restart
               </button>
               <button
                 type="button"
                 onClick={handleGoMenu}
-                className="rounded-xl border border-white/10 py-2.5 text-xs font-semibold text-slate-300 hover:bg-white/5 cursor-pointer touch-manipulation"
+                className="rounded-xl border border-white/10 py-2 sm:py-2.5 text-xs font-semibold text-slate-300 hover:bg-white/5 cursor-pointer touch-manipulation"
               >
                 Main Menu
               </button>
@@ -1866,7 +1866,7 @@ export default function App() {
       {/* ==================== GAME OVER MODAL ==================== */}
       {screen === 'gameover' && lastRun && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060a14]/78 p-4">
-          <div className="w-full max-w-sm max-h-[90dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-5 sm:p-6 shadow-2xl">
+          <div className="w-full max-w-[308px] sm:max-w-sm max-h-[80dvh] sm:max-h-[90dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-4 sm:p-6 shadow-2xl">
             <div className="text-center">
               {lastRun.isNewBest && (
                 <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300 mb-1">

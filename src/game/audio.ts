@@ -1,147 +1,400 @@
+import {
+  acquireSharedAudio,
+  getSharedAudioContext,
+  getSharedMasterOutput,
+  releaseSharedAudio,
+} from './audioContext';
 import { AUDIO_CONFIG } from './config';
 import type { SoundKey } from './types';
 
+// Lush C-major pentatonic frequencies for sparkling musical coin streaks
+const COIN_SCALE_HZ = [587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51, 1567.98];
+
+interface BakedSfxBank {
+  uiClick: AudioBuffer;
+  jump: AudioBuffer;
+  land: AudioBuffer;
+  spin: AudioBuffer;
+  sword: AudioBuffer;
+  sliceImpact: AudioBuffer;
+  hit: AudioBuffer;
+  whoosh: AudioBuffer;
+  villain: AudioBuffer;
+  portal: AudioBuffer;
+}
+
+const BAKE_SR = 24000;
+
+function createBuffer(ctx: AudioContext, seconds: number, fill: (i: number, t: number, dur: number) => number): AudioBuffer {
+  const len = Math.max(1, Math.floor(BAKE_SR * seconds));
+  const buf = ctx.createBuffer(1, len, BAKE_SR);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) {
+    const sample = fill(i, i / BAKE_SR, seconds);
+    data[i] = Math.max(-1, Math.min(1, sample));
+  }
+  return buf;
+}
+
+function bakeSfxBank(ctx: AudioContext): BakedSfxBank {
+  // Deterministic soft-filtered noise helper for warm organic transients
+  let lp1 = 0;
+  let lp2 = 0;
+  const resetNoise = () => {
+    lp1 = 0;
+    lp2 = 0;
+  };
+  const softNoise = (alpha: number) => {
+    const w = Math.random() * 2 - 1;
+    lp1 += alpha * (w - lp1);
+    return lp1;
+  };
+  const bandNoise = (loAlpha: number, hiAlpha: number) => {
+    const w = Math.random() * 2 - 1;
+    lp1 += hiAlpha * (w - lp1);
+    lp2 += loAlpha * (lp1 - lp2);
+    return lp1 - lp2;
+  };
+
+  // 1. Crisp tactile marimba/wood UI pop
+  const uiClick = createBuffer(ctx, 0.055, (_i, t, dur) => {
+    const env = Math.exp(-t * 68) * (1 - t / dur);
+    const body = Math.sin(2 * Math.PI * (760 - t * 1800) * t);
+    const over = Math.sin(2 * Math.PI * 1520 * t) * Math.exp(-t * 110) * 0.35;
+    return (body * 0.75 + over) * env * 0.6;
+  });
+
+  // 2. Snappy airy jump pop (springy bounce + soft upward puff, zero sci-fi siren!)
+  resetNoise();
+  let jumpPhase = 0;
+  const jump = createBuffer(ctx, 0.14, (_i, t, dur) => {
+    const freq = 185 + 310 * (1 - Math.exp(-t * 28));
+    jumpPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const env = Math.min(1, t / 0.008) * Math.exp(-t * 22) * (1 - t / dur);
+    const pop = Math.sin(jumpPhase) * 0.72 + Math.sin(jumpPhase * 2) * 0.14 * Math.exp(-t * 35);
+    const air = bandNoise(0.08, 0.45) * Math.exp(-t * 28) * 0.32;
+    return (pop + air) * env * 0.75;
+  });
+
+  // 3. Soft padded snow/ground landing thump
+  resetNoise();
+  let landPhase = 0;
+  const land = createBuffer(ctx, 0.095, (_i, t, dur) => {
+    const freq = 115 * Math.exp(-t * 18) + 42;
+    landPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const env = Math.min(1, t / 0.004) * Math.exp(-t * 34) * (1 - t / dur);
+    const thud = Math.sin(landPhase) * 0.75;
+    const scuff = softNoise(0.22) * Math.exp(-t * 42) * 0.36;
+    return (thud + scuff) * env * 0.8;
+  });
+
+  // 4. Tight aerodynamic whip-spin whoosh
+  resetNoise();
+  let spinPhase = 0;
+  const spin = createBuffer(ctx, 0.16, (_i, t, dur) => {
+    const arch = Math.sin((t / dur) * Math.PI);
+    const freq = 260 + arch * 340;
+    spinPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const air = bandNoise(0.12, 0.55) * arch * 0.58;
+    const hum = Math.sin(spinPhase) * arch * 0.28;
+    return (air + hum) * 0.72;
+  });
+
+  // 5. Crisp katana air-cut swoosh (zero harsh buzz)
+  resetNoise();
+  let swPhase = 0;
+  const sword = createBuffer(ctx, 0.145, (_i, t, dur) => {
+    const env = Math.min(1, t / 0.01) * Math.exp(-t * 20) * (1 - t / dur);
+    const freq = 880 * Math.exp(-t * 14) + 210;
+    swPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const bladeAir = bandNoise(0.18, 0.72) * 0.65;
+    const glint = Math.sin(swPhase) * 0.34 * Math.exp(-t * 18);
+    return (bladeAir + glint) * env * 0.82;
+  });
+
+  // 6. Juicy crate/ice slice impact (crisp snap + woody crack + warm sub punch)
+  resetNoise();
+  let slPhase = 0;
+  const sliceImpact = createBuffer(ctx, 0.18, (_i, t, dur) => {
+    const freq = 175 * Math.exp(-t * 20) + 55;
+    slPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const sub = Math.sin(slPhase) * Math.exp(-t * 24) * 0.68;
+    const crack = bandNoise(0.22, 0.82) * Math.exp(-t * 32) * 0.78;
+    const chime = Math.sin(2 * Math.PI * 1240 * t) * Math.exp(-t * 40) * 0.22;
+    return (sub + crack + chime) * (1 - t / dur) * 0.85;
+  });
+
+  // 7. Punchy damped impact thud (zero harsh buzzing sawtooth!)
+  resetNoise();
+  let hitPhase = 0;
+  const hit = createBuffer(ctx, 0.22, (_i, t, dur) => {
+    const freq = 135 * Math.exp(-t * 14) + 38;
+    hitPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const env = Math.min(1, t / 0.004) * Math.exp(-t * 14) * (1 - t / dur);
+    const punch = Math.tanh(Math.sin(hitPhase) * 1.9) * 0.72;
+    const crunch = softNoise(0.18) * Math.exp(-t * 22) * 0.52;
+    return (punch + crunch) * env * 0.88;
+  });
+
+  // 8. Silky aerial flip / stunt breeze whoosh
+  resetNoise();
+  const whoosh = createBuffer(ctx, 0.19, (_i, t, dur) => {
+    const arch = Math.sin((t / dur) * Math.PI);
+    const air = bandNoise(0.1, 0.58) * arch * 0.52;
+    return air * 0.75;
+  });
+
+  // 9. Dark tight sub-pulse villain warning (clean, cinematic, non-harsh)
+  resetNoise();
+  let vilPhase = 0;
+  const villain = createBuffer(ctx, 0.28, (_i, t, dur) => {
+    const freq = 104 - 28 * (t / dur);
+    vilPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const env = Math.min(1, t / 0.02) * Math.exp(-t * 7.5) * (1 - t / dur);
+    const brass = Math.tanh((Math.sin(vilPhase) + 0.45 * Math.sin(vilPhase * 2)) * 1.6) * 0.58;
+    const hiss = bandNoise(0.25, 0.65) * Math.exp(-t * 16) * 0.22;
+    return (brass + hiss) * env * 0.75;
+  });
+
+  // 10. Dimensional portal shimmer whoosh + soft sub swell
+  resetNoise();
+  let portPhase = 0;
+  const portal = createBuffer(ctx, 0.36, (_i, t, dur) => {
+    const arch = Math.sin((t / dur) * Math.PI);
+    const freq = 95 + 140 * arch;
+    portPhase += (2 * Math.PI * freq) / BAKE_SR;
+    const air = bandNoise(0.14, 0.62) * arch * 0.52;
+    const sub = Math.sin(portPhase) * arch * 0.42;
+    return (air + sub) * 0.72;
+  });
+
+  return {
+    uiClick,
+    jump,
+    land,
+    spin,
+    sword,
+    sliceImpact,
+    hit,
+    whoosh,
+    villain,
+    portal,
+  };
+}
+
 /**
- * Placeholder Web Audio synth sound manager.
- * File paths live in AUDIO_CONFIG so recorded SFX can replace synth tones seamlessly.
+ * Crisp, Zero-Lag Pre-Baked Arcade Sound Manager.
+ * Runs on the single shared AudioContext with pre-rendered percussive SFX buffers,
+ * pentatonic musical chimes, and strict mobile-safe voice throttling (zero per-SFX buffer allocations).
  */
 export class SoundManager {
-  private ctx: AudioContext | null = null;
+  private sfxBus: GainNode | null = null;
+  private bank: BakedSfxBank | null = null;
   private enabled = true;
   private coinStreak = 0;
-  private lastCoinTime = 0;
+  private lastCoinMs = 0;
+  private lastPlayedMs = new Map<SoundKey, number>();
 
   public readonly config = AUDIO_CONFIG;
 
+  constructor() {
+    acquireSharedAudio();
+  }
+
   public setEnabled(flag: boolean): void {
     this.enabled = flag;
+    if (this.sfxBus) {
+      const ctx = getSharedAudioContext();
+      if (ctx) {
+        this.sfxBus.gain.setTargetAtTime(flag ? 0.92 : 0.0001, ctx.currentTime, 0.04);
+      }
+    }
   }
 
   public isEnabled(): boolean {
     return this.enabled;
   }
 
-  private ensureContext(): AudioContext | null {
+  private ensureReady(): { ctx: AudioContext; bus: GainNode; bank: BakedSfxBank } | null {
     if (!this.enabled) return null;
-    try {
-      if (!this.ctx) {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) return null;
-        this.ctx = new AudioCtx();
-      }
-      if (this.ctx.state === 'suspended') {
-        void this.ctx.resume();
-      }
-      return this.ctx;
-    } catch {
-      return null;
+    const ctx = getSharedAudioContext();
+    const master = getSharedMasterOutput();
+    if (!ctx || !master) return null;
+
+    if (!this.sfxBus) {
+      this.sfxBus = ctx.createGain();
+      this.sfxBus.gain.value = this.enabled ? 0.92 : 0.0001;
+      this.sfxBus.connect(master);
     }
+    if (!this.bank) {
+      this.bank = bakeSfxBank(ctx);
+    }
+    return { ctx, bus: this.sfxBus, bank: this.bank };
   }
 
   public play(key: SoundKey): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!this.enabled) return;
+
+    // Rate-limit rapid bursts (e.g., magnet coin trails) so mobile audio stays crystal-smooth
+    const nowMs = performance.now();
+    const minGapMs = key === 'coin' ? 48 : key === 'land' ? 70 : 32;
+    const prevMs = this.lastPlayedMs.get(key) ?? 0;
+    if (nowMs - prevMs < minGapMs) return;
+    this.lastPlayedMs.set(key, nowMs);
+
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, bus, bank } = ready;
+    if (ctx.state !== 'running') return;
 
     const vol = AUDIO_CONFIG[key]?.volume ?? 0.4;
     const now = ctx.currentTime;
 
     switch (key) {
+      case 'uiClick':
+        this.playBuffer(ctx, bus, bank.uiClick, now, vol * 0.72, 1.0);
+        break;
+
       case 'jump':
-        this.tone(ctx, 'triangle', 220, 520, now, 0.14, vol * 0.55);
-        break;
-
-      case 'flip':
-        this.tone(ctx, 'sine', 360, 780, now, 0.16, vol * 0.5);
-        this.tone(ctx, 'triangle', 540, 960, now + 0.06, 0.14, vol * 0.38);
-        break;
-
-      case 'spin':
-        this.tone(ctx, 'sine', 420, 680, now, 0.1, vol * 0.38);
-        this.tone(ctx, 'sine', 680, 480, now + 0.09, 0.1, vol * 0.28);
+        this.playBuffer(ctx, bus, bank.jump, now, vol * 0.78, 0.98 + Math.random() * 0.05);
         break;
 
       case 'land':
-        this.tone(ctx, 'sine', 130, 58, now, 0.09, vol * 0.5);
+        this.playBuffer(ctx, bus, bank.land, now, vol * 0.62, 0.96 + Math.random() * 0.08);
+        break;
+
+      case 'spin':
+        this.playBuffer(ctx, bus, bank.spin, now, vol * 0.68, 1.0);
+        break;
+
+      case 'flip':
+        this.playBuffer(ctx, bus, bank.whoosh, now, vol * 0.55, 1.15);
+        this.chime(ctx, bus, 523.25, now, 0.13, vol * 0.34);
+        this.chime(ctx, bus, 783.99, now + 0.045, 0.15, vol * 0.28);
+        break;
+
+      case 'flyStunt':
+        this.playBuffer(ctx, bus, bank.whoosh, now, vol * 0.5, 1.28);
+        this.chime(ctx, bus, 659.25, now, 0.14, vol * 0.3);
+        this.chime(ctx, bus, 987.77, now + 0.045, 0.16, vol * 0.24);
         break;
 
       case 'coin': {
-        const t = performance.now();
-        if (t - this.lastCoinTime < 650) {
-          this.coinStreak = Math.min(this.coinStreak + 1, 10);
+        if (nowMs - this.lastCoinMs < 620) {
+          this.coinStreak = Math.min(this.coinStreak + 1, COIN_SCALE_HZ.length - 1);
         } else {
           this.coinStreak = 0;
         }
-        this.lastCoinTime = t;
-        const base = 740 * Math.pow(1.045, this.coinStreak);
-        this.tone(ctx, 'sine', base, base * 1.25, now, 0.075, vol * 0.45);
-        this.tone(ctx, 'triangle', base * 1.5, base * 1.55, now + 0.045, 0.09, vol * 0.3);
+        this.lastCoinMs = nowMs;
+        const hz = COIN_SCALE_HZ[this.coinStreak];
+        // Warm glassy marimba chime + delicate octave sparkle
+        this.chime(ctx, bus, hz, now, 0.11, vol * 0.42);
+        this.chime(ctx, bus, hz * 2, now + 0.018, 0.075, vol * 0.14);
         break;
       }
 
       case 'sword':
-        this.noiseBurst(ctx, now, 0.13, vol * 0.45, 1600);
-        this.tone(ctx, 'sawtooth', 760, 210, now, 0.15, vol * 0.35);
-        break;
-
-      case 'star':
-        [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
-          this.tone(ctx, 'triangle', freq, freq * 1.02, now + i * 0.065, 0.2, vol * 0.4);
-        });
-        break;
-
-      case 'hit':
-        this.noiseBurst(ctx, now, 0.18, vol * 0.65, 420);
-        this.tone(ctx, 'sawtooth', 165, 52, now, 0.22, vol * 0.55);
-        break;
-
-      case 'gameOver':
-        [349.23, 311.13, 277.18, 220.0].forEach((freq, i) => {
-          this.tone(ctx, 'sawtooth', freq, freq * 0.94, now + i * 0.14, 0.24, vol * 0.35);
-        });
-        break;
-
-      case 'sceneSwitch':
-        this.tone(ctx, 'sine', 330, 660, now, 0.28, vol * 0.35);
-        this.tone(ctx, 'triangle', 495, 990, now + 0.09, 0.3, vol * 0.28);
-        break;
-
-      case 'uiClick':
-        this.tone(ctx, 'sine', 560, 690, now, 0.055, vol * 0.35);
+        this.playBuffer(ctx, bus, bank.sword, now, vol * 0.8, 0.96 + Math.random() * 0.1);
         break;
 
       case 'sliceImpact':
-        // Crisp plasma cut shimmer + wood/crate split crack + low punch
-        this.noiseBurst(ctx, now, 0.09, vol * 0.65, 2400);
-        this.tone(ctx, 'sawtooth', 980, 260, now, 0.11, vol * 0.38);
-        this.noiseBurst(ctx, now + 0.03, 0.14, vol * 0.55, 650);
-        this.tone(ctx, 'triangle', 190, 64, now + 0.02, 0.14, vol * 0.5);
+        this.playBuffer(ctx, bus, bank.sliceImpact, now, vol * 0.88, 0.95 + Math.random() * 0.12);
         break;
 
-      case 'flyStunt':
-        this.tone(ctx, 'sine', 440, 880, now, 0.18, vol * 0.42);
-        this.tone(ctx, 'triangle', 660, 1320, now + 0.05, 0.2, vol * 0.32);
+      case 'star': {
+        const chord = [523.25, 659.25, 783.99, 987.77, 1174.66];
+        for (let i = 0; i < chord.length; i++) {
+          this.chime(ctx, bus, chord[i], now + i * 0.052, 0.24, vol * 0.34);
+        }
+        break;
+      }
+
+      case 'hit':
+        this.playBuffer(ctx, bus, bank.hit, now, vol * 0.85, 1.0);
         break;
 
-      case 'villainSurge':
-        // Deep cyber-horn warning growl + electric baton crackle
-        this.tone(ctx, 'sawtooth', 120, 74, now, 0.32, vol * 0.48);
-        this.tone(ctx, 'square', 180, 110, now + 0.04, 0.26, vol * 0.26);
-        this.noiseBurst(ctx, now + 0.06, 0.16, vol * 0.42, 1900);
+      case 'gameOver': {
+        // Warm mellow lo-fi vinyl-down descending triad (zero harsh sawtooth buzzer)
+        const notes = [392.0, 329.63, 293.66, 220.0];
+        for (let i = 0; i < notes.length; i++) {
+          this.warmNote(ctx, bus, notes[i], notes[i] * 0.96, now + i * 0.12, 0.26, vol * 0.36);
+        }
+        break;
+      }
+
+      case 'sceneSwitch':
+        this.playBuffer(ctx, bus, bank.whoosh, now, vol * 0.45, 0.92);
+        this.chime(ctx, bus, 440.0, now, 0.24, vol * 0.28);
+        this.chime(ctx, bus, 659.25, now + 0.07, 0.28, vol * 0.26);
         break;
 
       case 'portalWarp':
-        // Dimensional vortex whoosh + shimmering harmonic chord + arrival bass thump
-        this.noiseBurst(ctx, now, 0.34, vol * 0.55, 1400);
-        this.tone(ctx, 'sine', 220, 880, now, 0.32, vol * 0.45);
-        this.tone(ctx, 'triangle', 330, 1320, now + 0.05, 0.35, vol * 0.36);
-        this.tone(ctx, 'sine', 130, 52, now + 0.04, 0.26, vol * 0.58);
+        this.playBuffer(ctx, bus, bank.portal, now, vol * 0.78, 1.0);
+        this.chime(ctx, bus, 392.0, now + 0.03, 0.28, vol * 0.32);
+        this.chime(ctx, bus, 587.33, now + 0.09, 0.32, vol * 0.28);
+        this.chime(ctx, bus, 783.99, now + 0.15, 0.34, vol * 0.22);
+        break;
+
+      case 'villainSurge':
+        this.playBuffer(ctx, bus, bank.villain, now, vol * 0.72, 1.0);
         break;
     }
   }
 
-  private tone(
+  private playBuffer(
     ctx: AudioContext,
-    type: OscillatorType,
+    dest: AudioNode,
+    buffer: AudioBuffer,
+    startTime: number,
+    gainLevel: number,
+    playbackRate: number,
+  ): void {
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.setValueAtTime(playbackRate, startTime);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gainLevel, startTime);
+
+    src.connect(g);
+    g.connect(dest);
+    src.onended = () => {
+      src.disconnect();
+      g.disconnect();
+    };
+    src.start(startTime);
+  }
+
+  private chime(
+    ctx: AudioContext,
+    dest: AudioNode,
+    freq: number,
+    startTime: number,
+    duration: number,
+    peakGain: number,
+  ): void {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, startTime);
+
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(peakGain, startTime + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+    osc.connect(g);
+    g.connect(dest);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
+    osc.start(startTime);
+    osc.stop(startTime + duration + 0.015);
+  }
+
+  private warmNote(
+    ctx: AudioContext,
+    dest: AudioNode,
     freqStart: number,
     freqEnd: number,
     startTime: number,
@@ -149,58 +402,31 @@ export class SoundManager {
     peakGain: number,
   ): void {
     const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
+    const g = ctx.createGain();
+    osc.type = 'triangle';
     osc.frequency.setValueAtTime(freqStart, startTime);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), startTime + duration);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), startTime + duration);
 
-    gain.gain.setValueAtTime(0.0001, startTime);
-    gain.gain.linearRampToValueAtTime(peakGain, startTime + 0.012);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(peakGain, startTime + 0.014);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
 
-    osc.connect(gain);
-    gain.connect(ctx.destination);
+    osc.connect(g);
+    g.connect(dest);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
     osc.start(startTime);
     osc.stop(startTime + duration + 0.02);
   }
 
-  private noiseBurst(
-    ctx: AudioContext,
-    startTime: number,
-    duration: number,
-    peakGain: number,
-    filterFreq: number,
-  ): void {
-    const sampleRate = ctx.sampleRate;
-    const frameCount = Math.max(1, Math.floor(sampleRate * duration));
-    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < frameCount; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(filterFreq, startTime);
-    filter.Q.setValueAtTime(1.1, startTime);
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(peakGain, startTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
-
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    src.start(startTime);
-  }
-
   public dispose(): void {
-    if (this.ctx) {
-      void this.ctx.close();
-      this.ctx = null;
+    if (this.sfxBus) {
+      this.sfxBus.disconnect();
+      this.sfxBus = null;
     }
+    this.bank = null;
+    releaseSharedAudio();
   }
 }

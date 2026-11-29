@@ -1,16 +1,9 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
-  browserLocalPersistence,
-  browserPopupRedirectResolver,
-  browserSessionPersistence,
   getAuth,
-  getRedirectResult,
-  indexedDBLocalPersistence,
-  initializeAuth,
   onAuthStateChanged,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -76,22 +69,7 @@ export interface FirestoreErrorInfo {
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Auth with IndexedDB -> Local -> Session persistence chain + explicit popupRedirectResolver
-// so mobile Safari, mobile Chrome, and standalone webviews retain Google sessions cleanly without racing.
-export const auth = (() => {
-  try {
-    return initializeAuth(app, {
-      persistence: [
-        indexedDBLocalPersistence,
-        browserLocalPersistence,
-        browserSessionPersistence,
-      ],
-      popupRedirectResolver: browserPopupRedirectResolver,
-    });
-  } catch {
-    return getAuth(app);
-  }
-})();
+export const auth = getAuth(app);
 
 // Force HTTP long-polling so Cloud Firestore connects reliably through sandboxed iframes,
 // mobile networks, and strict proxies that stall WebChannel streaming connections.
@@ -185,63 +163,13 @@ export function toGoogleAccountProfile(user: User): GoogleAccountProfile {
   };
 }
 
-export interface GoogleSignInOutcome {
-  user: User | null;
-  redirected: boolean;
-}
-
 /**
- * Completes a returning mobile Google OAuth redirect sign-in on app startup.
+ * Starts Google Sign-In using signInWithPopup directly (the supported flow in this hosting
+ * environment, preserving user-activation gesture on mobile Safari/Chrome and desktop).
  */
-export async function completeGoogleRedirectSignIn(): Promise<User | null> {
-  try {
-    const result = await getRedirectResult(auth, browserPopupRedirectResolver);
-    return result?.user ?? null;
-  } catch (err) {
-    console.warn('Google redirect sign-in check:', err);
-    return null;
-  }
-}
-
-/**
- * Starts Google Sign-In using signInWithPopup first (preserving the synchronous user tap gesture
- * for iOS Safari / Android Chrome and embedded previews), and automatically falls back to
- * signInWithRedirect on top-level mobile browsers when popups are blocked or unsupported.
- */
-export async function signInWithGoogle(): Promise<GoogleSignInOutcome> {
-  const startedAt = Date.now();
-  try {
-    const result = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
-    return { user: result.user, redirected: false };
-  } catch (err) {
-    const code = (err as { code?: string })?.code ?? '';
-    const elapsedMs = Date.now() - startedAt;
-    const isMobile = isMobileBrowser();
-    const inIframe = isInEmbeddedIframe();
-
-    const shouldFallbackToRedirect =
-      !inIframe &&
-      isMobile &&
-      (code === 'auth/popup-blocked' ||
-        code === 'auth/operation-not-supported-in-this-environment' ||
-        code === 'auth/web-storage-unsupported' ||
-        code === 'auth/internal-error' ||
-        (code === 'auth/popup-closed-by-user' && elapsedMs < 900));
-
-    if (shouldFallbackToRedirect) {
-      await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
-      return { user: null, redirected: true };
-    }
-
-    throw err;
-  }
-}
-
-/**
- * Explicit full-page redirect sign-in fallback for mobile browsers that block popups.
- */
-export async function signInWithGoogleRedirect(): Promise<void> {
-  await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
 }
 
 export async function signOutGoogle(): Promise<void> {
