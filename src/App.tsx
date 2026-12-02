@@ -21,11 +21,27 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
-  createAccountOnChainReceipt,
-  fetchSuiBalanceMist,
-  formatMistToSui,
+  connectSuiWallet,
+  disconnectSuiWallet,
+  executeClaimCoinsTx,
+  executeCreateRunnerPassTx,
+  executeMintYetiNftTx,
+  executeSubmitScoreTx,
+  subscribeSuiWallets,
+  type ConnectedSuiWallet,
+  type DetectedSuiWallet,
+} from './blockchain/suiWallet';
+import {
+  fetchOnChainAccountSummary,
   formatSuiIdentifier,
+  getConfiguredMovePackageId,
+  setConfiguredMovePackageId,
+  verifyMovePackageOnChain,
+  type MovePackageStatus,
+  type OnChainAccountSummary,
 } from './blockchain/walletService';
+import { pinActionProofToWalrus, pinYetiToWalrus } from './blockchain/walrusService';
+import { ArcadeToggle } from './components/ArcadeToggle';
 import { StoreOverlay } from './components/StoreOverlay';
 import { Web3HubOverlay } from './components/Web3HubOverlay';
 import {
@@ -124,7 +140,7 @@ function CharacterAvatar({
   if (failed) {
     return (
       <div
-        className={`flex items-center justify-center rounded-xl border border-white/15 font-[var(--font-display)] font-extrabold text-slate-950 shrink-0 ${className}`}
+        className={`flex items-center justify-center rounded-xl border-2 border-[#040711] shadow-[0_3px_0_#040711,inset_0_1px_0_rgba(255,255,255,0.28)] font-[var(--font-display)] font-extrabold text-slate-950 shrink-0 ${className}`}
         style={{ backgroundColor: accentHex }}
       >
         {alt.slice(0, 2).toUpperCase()}
@@ -138,7 +154,7 @@ function CharacterAvatar({
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
-      className={`rounded-xl object-contain bg-[#0e1526]/90 p-1 border border-white/15 shrink-0 ${className}`}
+      className={`rounded-xl object-contain bg-[#0e172c] p-1 border-2 border-[#040711] shadow-[0_3px_0_#040711,inset_0_1px_0_rgba(255,255,255,0.16)] shrink-0 ${className}`}
     />
   );
 }
@@ -163,12 +179,18 @@ export default function App() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [contextLost, setContextLost] = useState(false);
 
-  // Google Account & Cloud Sync state (no forced wallet connections!)
+  // Google Account Cloud Sync + Live Sui Wallet Standard state
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [account, setAccount] = useState<GoogleAccountProfile | null>(null);
-  const [suiBalanceFormatted, setSuiBalanceFormatted] = useState<string | null>(null);
+  const [detectedWallets, setDetectedWallets] = useState<DetectedSuiWallet[]>([]);
+  const [connectedWallet, setConnectedWallet] = useState<ConnectedSuiWallet | null>(null);
+  const [onChainSummary, setOnChainSummary] = useState<OnChainAccountSummary | null>(null);
+  const [onChainLoading, setOnChainLoading] = useState(false);
+  const [movePackageStatus, setMovePackageStatus] = useState<MovePackageStatus | null>(null);
   const [web3Busy, setWeb3Busy] = useState<string | null>(null);
   const [web3Status, setWeb3Status] = useState<string | null>(null);
+  const [pinningCharId, setPinningCharId] = useState<CharacterId | null>(null);
+  const [walrusError, setWalrusError] = useState<string | null>(null);
   const authInFlightRef = useRef(false);
   const [dailyRuns, setDailyRuns] = useState<DailyLeaderboardEntry[]>([]);
   const [dailyRunsLoading, setDailyRunsLoading] = useState(false);
@@ -231,25 +253,67 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Refresh optional Sui balance whenever the user has saved a Sui address or .sui name
+  // Auto-discover installed Sui Wallet Standard browser extensions (Slush, Suiet, Phantom, etc.)
   useEffect(() => {
-    const suiId = save.blockchain.suiIdentifier.trim();
-    if (!suiId) {
-      setSuiBalanceFormatted(null);
+    return subscribeSuiWallets((wallets) => {
+      setDetectedWallets(wallets);
+    });
+  }, []);
+
+  // Verify any configured Move package ID on live Sui GraphQL whenever the network changes
+  useEffect(() => {
+    let active = true;
+    const configuredPkg = getConfiguredMovePackageId(save.blockchain.network);
+    if (!configuredPkg) {
+      setMovePackageStatus(null);
       return;
     }
-    let active = true;
-    fetchSuiBalanceMist(save.blockchain.network, suiId)
-      .then((mist) => {
-        if (active) setSuiBalanceFormatted(formatMistToSui(mist));
+    verifyMovePackageOnChain(save.blockchain.network, configuredPkg)
+      .then((status) => {
+        if (active) setMovePackageStatus(status);
       })
       .catch(() => {
-        if (active) setSuiBalanceFormatted(null);
+        if (active) setMovePackageStatus(null);
       });
     return () => {
       active = false;
     };
-  }, [save.blockchain.suiIdentifier, save.blockchain.network]);
+  }, [save.blockchain.network]);
+
+  const syncLiveOnChainState = useCallback(
+    async (
+      wallet: ConnectedSuiWallet | null,
+      network: SuiNetworkId,
+      verifiedPkgId: string | null,
+    ) => {
+      if (!wallet) {
+        setOnChainSummary(null);
+        return;
+      }
+      setOnChainLoading(true);
+      try {
+        const summary = await fetchOnChainAccountSummary(network, wallet.address, verifiedPkgId);
+        setOnChainSummary(summary);
+      } catch {
+        setOnChainSummary(null);
+      } finally {
+        setOnChainLoading(false);
+      }
+    },
+    [],
+  );
+
+  // Sync live SUI balance + owned YetiRunnerPass + owned YetiCharacterNFT objects via Sui GraphQL
+  useEffect(() => {
+    const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+    void syncLiveOnChainState(connectedWallet, save.blockchain.network, verifiedPkgId);
+  }, [
+    connectedWallet,
+    save.blockchain.network,
+    movePackageStatus?.verified,
+    movePackageStatus?.packageId,
+    syncLiveOnChainState,
+  ]);
 
   // Mount WebGL RunnerEngine once
   useEffect(() => {
@@ -616,109 +680,274 @@ export default function App() {
     [updateSave],
   );
 
-  const handleSaveSuiIdentifier = useCallback(
-    async (identifier: string) => {
-      const clean = identifier.trim().slice(0, 100);
-      engineRef.current?.audio.play('uiClick');
-      updateSave((prev) => ({
-        ...prev,
-        blockchain: { ...prev.blockchain, suiIdentifier: clean },
-      }));
-      setWeb3Status(`Saved reward destination: ${formatSuiIdentifier(clean)}.`);
-    },
-    [updateSave],
-  );
-
-  const handleRefreshBalance = useCallback(async () => {
-    const suiId = saveRef.current.blockchain.suiIdentifier.trim();
-    if (!suiId) return;
-    engineRef.current?.audio.play('uiClick');
-    const mist = await fetchSuiBalanceMist(saveRef.current.blockchain.network, suiId);
-    setSuiBalanceFormatted(formatMistToSui(mist));
-  }, []);
-
-  const handleClaimCoins = useCallback(
-    async (overrideIdentifier?: string) => {
-      const user = firebaseUserRef.current;
-      if (!user) return;
-      const cur = saveRef.current;
-      const suiId = (overrideIdentifier ?? cur.blockchain.suiIdentifier).trim();
-      if (!suiId) return;
-      const claimable = Math.max(0, cur.lifetimeCoins - cur.blockchain.claimedCoins);
-      if (claimable <= 0) return;
-
-      setWeb3Busy('claim_coins');
+  const handleConnectWallet = useCallback(
+    async (wallet: DetectedSuiWallet) => {
+      setWeb3Busy(`connect_${wallet.id}`);
       setWeb3Status(null);
       try {
-        const { receipt } = await createAccountOnChainReceipt({
-          accountUid: user.uid,
-          suiIdentifier: suiId,
-          network: cur.blockchain.network,
-          kind: 'claim_coins',
-          summary: `Claimed ${claimable.toLocaleString()} SUI Runner Coins`,
-          payload: { amount: claimable },
-        });
-        const nextSave: SaveData = {
-          ...cur,
-          blockchain: {
-            ...cur.blockchain,
-            suiIdentifier: suiId,
-            claimedCoins: cur.blockchain.claimedCoins + claimable,
-            receipts: [receipt, ...cur.blockchain.receipts].slice(0, 20),
-          },
-        };
-        writeSaveData(nextSave);
-        setSave(nextSave);
-        await recordCloudReceipt(user, nextSave, receipt, suiId);
+        const connected = await connectSuiWallet(wallet);
+        setConnectedWallet(connected);
+        updateSave((prev) => ({
+          ...prev,
+          blockchain: { ...prev.blockchain, suiIdentifier: connected.address },
+        }));
         setWeb3Status(
-          `Claimed ${claimable.toLocaleString()} SUI Runner Coins for ${formatSuiIdentifier(suiId)}.`,
+          `Connected ${connected.walletName} (${formatSuiIdentifier(connected.address)}) on Sui ${saveRef.current.blockchain.network}.`,
         );
-        engineRef.current?.audio.play('coin');
+        engineRef.current?.audio.play('uiClick');
       } catch (err) {
-        setWeb3Status(err instanceof Error ? err.message : 'Unable to record reward claim.');
+        setWeb3Status(
+          err instanceof Error ? err.message : `Unable to connect ${wallet.name}.`,
+        );
       } finally {
         setWeb3Busy(null);
       }
     },
-    [],
+    [updateSave],
   );
 
-  const handleSubmitScore = useCallback(
-    async (overrideIdentifier?: string) => {
-      const user = firebaseUserRef.current;
-      if (!user) return;
-      const cur = saveRef.current;
-      const suiId = (overrideIdentifier ?? cur.blockchain.suiIdentifier).trim();
-      if (!suiId) return;
-      if (cur.highScore <= 0 || cur.highScore <= cur.blockchain.onChainBestScore) return;
+  const handleDisconnectWallet = useCallback(async () => {
+    setWeb3Busy('disconnect_wallet');
+    try {
+      await disconnectSuiWallet(connectedWallet);
+      setConnectedWallet(null);
+      setOnChainSummary(null);
+      setWeb3Status('Disconnected Sui wallet.');
+      engineRef.current?.audio.play('uiClick');
+    } finally {
+      setWeb3Busy(null);
+    }
+  }, [connectedWallet]);
 
-      setWeb3Busy('submit_score');
+  const handleRefreshOnChainState = useCallback(() => {
+    if (!connectedWallet) return;
+    engineRef.current?.audio.play('uiClick');
+    const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+    void syncLiveOnChainState(connectedWallet, saveRef.current.blockchain.network, verifiedPkgId);
+  }, [connectedWallet, movePackageStatus, syncLiveOnChainState]);
+
+  const handleVerifyMovePackage = useCallback(
+    async (packageId: string) => {
+      const network = saveRef.current.blockchain.network;
+      setWeb3Busy('verify_pkg');
       setWeb3Status(null);
       try {
-        const { receipt } = await createAccountOnChainReceipt({
-          accountUid: user.uid,
-          suiIdentifier: suiId,
-          network: cur.blockchain.network,
-          kind: 'submit_score',
-          summary: `Verified High Score ${cur.highScore.toLocaleString()} (${cur.bestDistance}m)`,
-          payload: {
-            score: cur.highScore,
-            distance: cur.bestDistance,
-            characterId: cur.selectedCharacter,
-          },
-        });
-        const nextSave: SaveData = {
-          ...cur,
-          blockchain: {
-            ...cur.blockchain,
-            suiIdentifier: suiId,
-            onChainBestScore: Math.max(cur.blockchain.onChainBestScore, cur.highScore),
-            receipts: [receipt, ...cur.blockchain.receipts].slice(0, 20),
-          },
-        };
-        writeSaveData(nextSave);
-        setSave(nextSave);
-        await recordCloudReceipt(user, nextSave, receipt, suiId);
+        const status = await verifyMovePackageOnChain(network, packageId);
+        setMovePackageStatus(status);
+        if (status.verified) {
+          setConfiguredMovePackageId(network, status.packageId);
+          setWeb3Status(
+            `Verified Move package ${formatSuiIdentifier(status.packageId)}::yeti_game live on Sui ${network}.`,
+          );
+          engineRef.current?.audio.play('star');
+          if (connectedWallet) {
+            await syncLiveOnChainState(connectedWallet, network, status.packageId);
+          }
+        } else {
+          setWeb3Status(status.error || 'Move package could not be verified on-chain.');
+        }
+      } catch (err) {
+        setWeb3Status(err instanceof Error ? err.message : 'Unable to verify Move package.');
+      } finally {
+        setWeb3Busy(null);
+      }
+    },
+    [connectedWallet, syncLiveOnChainState],
+  );
+
+  const handleClearMovePackage = useCallback(() => {
+    const network = saveRef.current.blockchain.network;
+    setConfiguredMovePackageId(network, null);
+    setMovePackageStatus(null);
+    setWeb3Status(`Switched Sui ${network} to live Sui PTB + Walrus Proof Anchoring mode.`);
+    engineRef.current?.audio.play('uiClick');
+  }, []);
+
+  const handleCreateRunnerPass = useCallback(async () => {
+    if (!connectedWallet) {
+      setWeb3Status('Connect a Sui wallet first to create your on-chain YetiRunnerPass.');
+      return;
+    }
+    const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+    if (!verifiedPkgId) {
+      setWeb3Status('Link and verify a published Move package ID before creating a Runner Pass.');
+      return;
+    }
+
+    const network = saveRef.current.blockchain.network;
+    setWeb3Busy('create_pass');
+    setWeb3Status(null);
+    try {
+      const { digest, passObjectId } = await executeCreateRunnerPassTx({
+        connected: connectedWallet,
+        network,
+        packageId: verifiedPkgId,
+      });
+      await syncLiveOnChainState(connectedWallet, network, verifiedPkgId);
+      setWeb3Status(
+        passObjectId
+          ? `Created on-chain YetiRunnerPass ${formatSuiIdentifier(passObjectId)} (tx ${digest.slice(0, 10)}...).`
+          : `Created on-chain YetiRunnerPass (tx ${digest.slice(0, 10)}...).`,
+      );
+      engineRef.current?.audio.play('portalWarp');
+    } catch (err) {
+      setWeb3Status(err instanceof Error ? err.message : 'Unable to create YetiRunnerPass on Sui.');
+    } finally {
+      setWeb3Busy(null);
+    }
+  }, [connectedWallet, movePackageStatus, syncLiveOnChainState]);
+
+  const handleClaimCoins = useCallback(async () => {
+    if (!connectedWallet) {
+      setWeb3Status('Connect a Sui wallet first to claim coins on-chain.');
+      return;
+    }
+    const cur = saveRef.current;
+    const network = cur.blockchain.network;
+    const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+    const passObjectId = onChainSummary?.runnerPass?.objectId ?? null;
+    const effectiveClaimed = Math.max(
+      cur.blockchain.claimedCoins,
+      onChainSummary?.runnerPass?.claimedLofiCoins ?? 0,
+    );
+    const claimable = Math.max(0, cur.lifetimeCoins - effectiveClaimed);
+    if (claimable <= 0) return;
+
+    setWeb3Busy('claim_coins');
+    setWeb3Status(null);
+    try {
+      // Step 1: Pin real reward claim proof JSON to Walrus Testnet
+      const proofPin = await pinActionProofToWalrus({
+        kind: 'claim_coins',
+        network,
+        walletAddress: connectedWallet.address,
+        amount: claimable,
+      });
+
+      // Step 2: Sign & execute real Sui transaction on-chain via Wallet Standard + Sui GraphQL
+      const txRes = await executeClaimCoinsTx({
+        connected: connectedWallet,
+        network,
+        amount: claimable,
+        walrusBlobId: proofPin.blobId,
+        verifiedPackageId: verifiedPkgId,
+        runnerPassObjectId: passObjectId,
+      });
+
+      const timestamp = Date.now();
+      const receipt = {
+        id: `claim_coins_${timestamp}`,
+        kind: 'claim_coins' as const,
+        summary: `Claimed ${claimable.toLocaleString()} SUI Runner Coins`,
+        digest: txRes.digest,
+        network,
+        timestamp,
+        mode: 'wallet' as const,
+        suiIdentifier: connectedWallet.address,
+        walrusBlobId: proofPin.blobId,
+        executionKind: txRes.executionKind,
+      };
+
+      const nextSave: SaveData = {
+        ...cur,
+        blockchain: {
+          ...cur.blockchain,
+          suiIdentifier: connectedWallet.address,
+          claimedCoins: effectiveClaimed + claimable,
+          receipts: [receipt, ...cur.blockchain.receipts].slice(0, 20),
+        },
+      };
+      writeSaveData(nextSave);
+      setSave(nextSave);
+
+      const user = firebaseUserRef.current;
+      if (user) {
+        await recordCloudReceipt(user, nextSave, receipt, connectedWallet.address).catch(() => {});
+      }
+
+      await syncLiveOnChainState(connectedWallet, network, verifiedPkgId);
+      setWeb3Status(
+        `Confirmed on Sui ${network}: claimed ${claimable.toLocaleString()} coins (tx ${txRes.digest.slice(0, 10)}...).`,
+      );
+      engineRef.current?.audio.play('coin');
+    } catch (err) {
+      setWeb3Status(
+        err instanceof Error ? err.message : 'Unable to execute Sui reward claim transaction.',
+      );
+    } finally {
+      setWeb3Busy(null);
+    }
+  }, [connectedWallet, movePackageStatus, onChainSummary, syncLiveOnChainState]);
+
+  const handleSubmitScore = useCallback(async () => {
+    if (!connectedWallet) {
+      setWeb3Status('Connect a Sui wallet first to submit your high score on-chain.');
+      return;
+    }
+    const cur = saveRef.current;
+    const network = cur.blockchain.network;
+    const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+    const passObjectId = onChainSummary?.runnerPass?.objectId ?? null;
+    const effectiveBest = Math.max(
+      cur.blockchain.onChainBestScore,
+      onChainSummary?.runnerPass?.bestScore ?? 0,
+    );
+    if (cur.highScore <= 0 || cur.highScore <= effectiveBest) return;
+
+    setWeb3Busy('submit_score');
+    setWeb3Status(null);
+    try {
+      // Step 1: Pin real high-score proof JSON to Walrus Testnet
+      const proofPin = await pinActionProofToWalrus({
+        kind: 'submit_score',
+        network,
+        walletAddress: connectedWallet.address,
+        score: cur.highScore,
+        distance: cur.bestDistance,
+        characterId: cur.selectedCharacter,
+      });
+
+      // Step 2: Sign & execute real Sui transaction on-chain
+      const txRes = await executeSubmitScoreTx({
+        connected: connectedWallet,
+        network,
+        score: cur.highScore,
+        distance: cur.bestDistance,
+        characterId: cur.selectedCharacter,
+        walrusBlobId: proofPin.blobId,
+        verifiedPackageId: verifiedPkgId,
+        runnerPassObjectId: passObjectId,
+      });
+
+      const timestamp = Date.now();
+      const receipt = {
+        id: `submit_score_${timestamp}`,
+        kind: 'submit_score' as const,
+        summary: `Verified High Score ${cur.highScore.toLocaleString()} (${cur.bestDistance}m)`,
+        digest: txRes.digest,
+        network,
+        timestamp,
+        mode: 'wallet' as const,
+        suiIdentifier: connectedWallet.address,
+        walrusBlobId: proofPin.blobId,
+        executionKind: txRes.executionKind,
+      };
+
+      const nextSave: SaveData = {
+        ...cur,
+        blockchain: {
+          ...cur.blockchain,
+          suiIdentifier: connectedWallet.address,
+          onChainBestScore: Math.max(effectiveBest, cur.highScore),
+          receipts: [receipt, ...cur.blockchain.receipts].slice(0, 20),
+        },
+      };
+      writeSaveData(nextSave);
+      setSave(nextSave);
+
+      const user = firebaseUserRef.current;
+      if (user) {
+        await recordCloudReceipt(user, nextSave, receipt, connectedWallet.address).catch(() => {});
         await recordDailyRun(user, nextSave, {
           score: cur.highScore,
           distance: cur.bestDistance,
@@ -727,76 +956,180 @@ export default function App() {
           difficulty: cur.settings.difficulty,
         }).catch(() => {});
         void refreshDailyRuns();
-        setWeb3Status(
-          `Verified high score ${cur.highScore.toLocaleString()} for ${formatSuiIdentifier(suiId)}.`,
-        );
-        engineRef.current?.audio.play('star');
-      } catch (err) {
-        setWeb3Status(err instanceof Error ? err.message : 'Unable to submit score right now.');
-      } finally {
-        setWeb3Busy(null);
       }
-    },
-    [refreshDailyRuns],
-  );
+
+      await syncLiveOnChainState(connectedWallet, network, verifiedPkgId);
+      setWeb3Status(
+        `Confirmed on Sui ${network}: high score ${cur.highScore.toLocaleString()} verified (tx ${txRes.digest.slice(0, 10)}...).`,
+      );
+      engineRef.current?.audio.play('star');
+    } catch (err) {
+      setWeb3Status(
+        err instanceof Error ? err.message : 'Unable to execute Sui high-score transaction.',
+      );
+    } finally {
+      setWeb3Busy(null);
+    }
+  }, [connectedWallet, movePackageStatus, onChainSummary, refreshDailyRuns, syncLiveOnChainState]);
 
   const handleMintYetiNft = useCallback(
-    async (charId: CharacterId, overrideIdentifier?: string) => {
-      const user = firebaseUserRef.current;
-      if (!user) return;
+    async (charId: CharacterId) => {
+      if (!connectedWallet) {
+        setWeb3Status('Connect a Sui wallet first to mint this Yeti on-chain.');
+        return;
+      }
       const cur = saveRef.current;
-      const suiId = (overrideIdentifier ?? cur.blockchain.suiIdentifier).trim();
-      if (!suiId) return;
-      if (!isCharacterUnlocked(cur, charId) || cur.blockchain.mintedNfts[charId]) return;
+      if (!isCharacterUnlocked(cur, charId)) return;
 
       const cfg = getCharacterById(charId);
+      const network = cur.blockchain.network;
+      const verifiedPkgId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+
       setWeb3Busy(`mint_${charId}`);
       setWeb3Status(null);
       try {
-        const { receipt, objectId } = await createAccountOnChainReceipt({
-          accountUid: user.uid,
-          suiIdentifier: suiId,
-          network: cur.blockchain.network,
-          kind: 'mint_yeti',
-          summary: `Minted ${cfg.name} Yeti NFT`,
-          payload: {
-            characterId: cfg.id,
-            name: cfg.name,
-            tier: cfg.tier,
-            homeWorld: cfg.homeWorldId,
-          },
+        // Step 1: Ensure portrait PNG & Sui Display NFT metadata JSON are pinned on Walrus Testnet
+        let pin = cur.blockchain.walrusPins?.[charId];
+        if (!pin) {
+          const pinRes = await pinYetiToWalrus(charId, connectedWallet.address);
+          pin = {
+            characterId: pinRes.characterId,
+            portraitBlobId: pinRes.portraitBlobId,
+            portraitUrl: pinRes.portraitUrl,
+            metadataBlobId: pinRes.metadataBlobId,
+            metadataUrl: pinRes.metadataUrl,
+            suiObjectId: pinRes.suiObjectId,
+            epochs: pinRes.epochs,
+            pinnedAt: pinRes.pinnedAt,
+            metadata: pinRes.metadata,
+          };
+        }
+
+        // Step 2: Sign & execute real Sui mint transaction referencing the real Walrus metadata Blob ID
+        const txRes = await executeMintYetiNftTx({
+          connected: connectedWallet,
+          network,
+          character: cfg,
+          walrusMetadataBlobId: pin.metadataBlobId,
+          verifiedPackageId: verifiedPkgId,
         });
+
+        const timestamp = Date.now();
+        const receipt = {
+          id: `mint_yeti_${timestamp}`,
+          kind: 'mint_yeti' as const,
+          summary: `Minted ${cfg.name} Yeti on Sui`,
+          digest: txRes.digest,
+          network,
+          timestamp,
+          mode: 'wallet' as const,
+          suiIdentifier: connectedWallet.address,
+          walrusBlobId: pin.metadataBlobId,
+          objectId: txRes.nftObjectId ?? undefined,
+          executionKind: txRes.executionKind,
+        };
+
+        const latest = saveRef.current;
         const nextSave: SaveData = {
-          ...cur,
-          unlockedCharacters: Array.from(new Set([...cur.unlockedCharacters, charId])),
+          ...latest,
+          unlockedCharacters: Array.from(new Set([...latest.unlockedCharacters, charId])),
           blockchain: {
-            ...cur.blockchain,
-            suiIdentifier: suiId,
+            ...latest.blockchain,
+            suiIdentifier: connectedWallet.address,
+            walrusPins: {
+              ...(latest.blockchain.walrusPins ?? {}),
+              [charId]: pin,
+            },
             mintedNfts: {
-              ...cur.blockchain.mintedNfts,
+              ...latest.blockchain.mintedNfts,
               [charId]: {
                 characterId: charId,
-                objectId: objectId ?? receipt.digest,
-                network: cur.blockchain.network,
-                mintedAt: receipt.timestamp,
-                digest: receipt.digest,
+                objectId: txRes.nftObjectId ?? txRes.digest,
+                network,
+                mintedAt: timestamp,
+                digest: txRes.digest,
+                walrusBlobId: pin.metadataBlobId,
+                executionKind: txRes.executionKind,
               },
             },
-            receipts: [receipt, ...cur.blockchain.receipts].slice(0, 20),
+            receipts: [receipt, ...latest.blockchain.receipts].slice(0, 20),
           },
         };
         writeSaveData(nextSave);
         setSave(nextSave);
-        await recordCloudReceipt(user, nextSave, receipt, suiId);
-        setWeb3Status(`Minted ${cfg.name} Yeti NFT for ${formatSuiIdentifier(suiId)}.`);
+
+        const user = firebaseUserRef.current;
+        if (user) {
+          await recordCloudReceipt(user, nextSave, receipt, connectedWallet.address).catch(() => {});
+        }
+
+        await syncLiveOnChainState(connectedWallet, network, verifiedPkgId);
+        setWeb3Status(
+          `Confirmed on Sui ${network}: minted ${cfg.name} linked to Walrus blob (tx ${txRes.digest.slice(0, 10)}...).`,
+        );
         engineRef.current?.audio.play('portalWarp');
       } catch (err) {
-        setWeb3Status(err instanceof Error ? err.message : 'Unable to mint Yeti NFT right now.');
+        setWeb3Status(
+          err instanceof Error ? err.message : 'Unable to execute Sui Yeti mint transaction.',
+        );
       } finally {
         setWeb3Busy(null);
       }
     },
-    [],
+    [connectedWallet, movePackageStatus, syncLiveOnChainState],
+  );
+
+  const handlePinYetiWalrus = useCallback(
+    async (charId: CharacterId) => {
+      if (pinningCharId) return;
+      const cur = saveRef.current;
+      if (!isCharacterUnlocked(cur, charId)) {
+        setWalrusError('Unlock this Yeti in the Roster or Store before pinning to Walrus.');
+        return;
+      }
+
+      const cfg = getCharacterById(charId);
+      setPinningCharId(charId);
+      setWalrusError(null);
+      try {
+        const ownerHint =
+          connectedWallet?.address || cur.blockchain.suiIdentifier || account?.displayName || undefined;
+        const result = await pinYetiToWalrus(charId, ownerHint);
+        updateSave((prev) => ({
+          ...prev,
+          blockchain: {
+            ...prev.blockchain,
+            walrusPins: {
+              ...(prev.blockchain.walrusPins ?? {}),
+              [charId]: {
+                characterId: result.characterId,
+                portraitBlobId: result.portraitBlobId,
+                portraitUrl: result.portraitUrl,
+                metadataBlobId: result.metadataBlobId,
+                metadataUrl: result.metadataUrl,
+                suiObjectId: result.suiObjectId,
+                epochs: result.epochs,
+                pinnedAt: result.pinnedAt,
+                metadata: result.metadata,
+              },
+            },
+          },
+        }));
+        engineRef.current?.audio.play('star');
+        setWeb3Status(
+          `Pinned ${cfg.name} portrait & NFT metadata on Walrus Testnet (${result.epochs} epochs).`,
+        );
+      } catch (err) {
+        setWalrusError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to pin Yeti portrait & metadata to Walrus Testnet right now.',
+        );
+      } finally {
+        setPinningCharId(null);
+      }
+    },
+    [account, connectedWallet, pinningCharId, updateSave],
   );
 
   const handleTogglePause = useCallback(() => {
@@ -959,9 +1292,9 @@ export default function App() {
 
       {/* WebGL context-lost fallback */}
       {contextLost && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#090d16]/95 p-6 text-center">
-          <div className="max-w-sm rounded-xl border border-white/15 bg-[#101726] p-6">
-            <h2 className="font-[var(--font-display)] text-xl font-bold text-white">
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#060a14]/92 p-6 text-center">
+          <div className="arcade-panel max-w-sm rounded-2xl p-6">
+            <h2 className="arcade-title font-[var(--font-display)] text-xl font-extrabold text-white">
               Graphics Context Paused
             </h2>
             <p className="mt-2 text-sm text-slate-300">
@@ -974,7 +1307,7 @@ export default function App() {
       {/* ==================== MAIN MENU ==================== */}
       {screen === 'menu' && (
         <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between safe-area-hud">
-          <header className="pointer-events-auto flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+          <header className="pointer-events-auto flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
             {/* Row 1: Brand + Compact Mobile Actions */}
             <div className="flex items-center justify-between gap-2 min-w-0">
               <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
@@ -982,24 +1315,24 @@ export default function App() {
                   src={equippedChar.portraitUrl}
                   alt={equippedChar.name}
                   accentHex={equippedChar.accentHex}
-                  className="h-10 w-10 sm:h-12 sm:w-12"
+                  className="h-11 w-11 sm:h-13 sm:w-13"
                 />
                 <div className="min-w-0">
-                  <h1 className="font-[var(--font-display)] text-lg sm:text-3xl font-extrabold tracking-tight text-white leading-none truncate">
+                  <h1 className="arcade-title font-[var(--font-display)] text-lg sm:text-3xl font-extrabold tracking-tight text-white leading-none truncate">
                     Lofi Yeti Runner
                   </h1>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] sm:text-xs text-slate-300 tabular-nums">
-                    <span className="font-semibold text-white truncate max-w-[96px] sm:max-w-none">
+                  <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] sm:text-xs text-slate-200 tabular-nums drop-shadow-[0_1px_2px_rgba(4,7,17,0.85)]">
+                    <span className="font-bold text-white truncate max-w-[96px] sm:max-w-none">
                       {equippedChar.name}
                     </span>
-                    <span aria-hidden="true">·</span>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
                     <span>Best {save.highScore.toLocaleString()}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-amber-300 font-semibold">
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span className="text-amber-300 font-bold">
                       {save.coinBalance.toLocaleString()} SUI
                     </span>
-                    <span aria-hidden="true" className="hidden sm:inline">·</span>
-                    <span className="hidden sm:inline">
+                    <span aria-hidden="true" className="hidden sm:inline text-slate-400">·</span>
+                    <span className="hidden sm:inline font-semibold text-sky-200">
                       {DIFFICULTIES[save.settings.difficulty].label}
                     </span>
                   </div>
@@ -1012,10 +1345,8 @@ export default function App() {
                   type="button"
                   onClick={handleToggleMusic}
                   aria-label={save.settings.musicEnabled ? 'Mute background beats' : 'Play background beats'}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer touch-manipulation ${
-                    save.settings.musicEnabled
-                      ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                      : 'border-white/12 bg-[#0c1220]/90 text-slate-400'
+                  className={`arcade-btn-sm flex h-10 w-10 items-center justify-center rounded-xl cursor-pointer touch-manipulation ${
+                    save.settings.musicEnabled ? 'arcade-btn-emerald' : 'arcade-btn-slate text-slate-300'
                   }`}
                 >
                   <Music className="h-4 w-4" />
@@ -1026,19 +1357,19 @@ export default function App() {
                     type="button"
                     onClick={handleOpenWeb3}
                     aria-label={`Account: ${account.displayName}`}
-                    className="flex h-9 items-center gap-1.5 rounded-lg border border-sky-400/45 bg-sky-500/15 px-2 text-xs font-semibold text-sky-100 cursor-pointer touch-manipulation"
+                    className="arcade-btn-sm arcade-btn-sky flex h-10 items-center gap-1.5 rounded-xl px-2.5 text-xs font-extrabold cursor-pointer touch-manipulation"
                   >
                     {account.photoURL ? (
                       <img
                         src={account.photoURL}
                         alt={account.displayName}
                         referrerPolicy="no-referrer"
-                        className="h-5 w-5 rounded-full object-cover border border-white/20"
+                        className="h-5 w-5 rounded-full object-cover border border-[#040711]"
                       />
                     ) : (
-                      <User className="h-3.5 w-3.5 text-sky-300" />
+                      <User className="h-3.5 w-3.5" />
                     )}
-                    <span className="max-w-[68px] truncate">{account.displayName}</span>
+                    <span className="max-w-[66px] truncate">{account.displayName}</span>
                   </button>
                 ) : (
                   <button
@@ -1046,7 +1377,7 @@ export default function App() {
                     data-auth-trigger="true"
                     disabled={web3Busy === 'google_auth'}
                     onClick={handleSignInGoogle}
-                    className="flex h-9 items-center gap-1 rounded-lg bg-white px-2.5 text-[11px] font-bold text-slate-900 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap touch-manipulation"
+                    className="arcade-btn-sm arcade-btn-white flex h-10 items-center gap-1 rounded-xl px-2.5 text-[11px] font-extrabold cursor-pointer whitespace-nowrap touch-manipulation"
                   >
                     <User className="h-3.5 w-3.5 text-sky-600 shrink-0" />
                     {web3Busy === 'google_auth' ? '...' : 'Sign In'}
@@ -1067,10 +1398,8 @@ export default function App() {
                     ? `Beat: ${getMusicBeatLabel(save.settings.musicBeat, previewSceneId)}`
                     : 'Beats Muted'
                 }
-                className={`hidden sm:flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[36px] ${
-                  save.settings.musicEnabled
-                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'
-                    : 'border-white/12 bg-[#0c1220]/90 text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                className={`arcade-btn-sm hidden sm:flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[38px] ${
+                  save.settings.musicEnabled ? 'arcade-btn-emerald' : 'arcade-btn-slate text-slate-300'
                 }`}
               >
                 <Music className="h-3.5 w-3.5 shrink-0" />
@@ -1086,17 +1415,17 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleOpenWeb3}
-                  className="hidden sm:flex items-center gap-2 rounded-lg border border-sky-400/45 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  className="arcade-btn-sm arcade-btn-sky hidden sm:flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-extrabold cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
                 >
                   {account.photoURL ? (
                     <img
                       src={account.photoURL}
                       alt={account.displayName}
                       referrerPolicy="no-referrer"
-                      className="h-5 w-5 rounded-full object-cover border border-white/20"
+                      className="h-5 w-5 rounded-full object-cover border border-[#040711]"
                     />
                   ) : (
-                    <User className="h-3.5 w-3.5 text-sky-300" />
+                    <User className="h-3.5 w-3.5" />
                   )}
                   <span className="max-w-[110px] truncate">{account.displayName}</span>
                 </button>
@@ -1106,15 +1435,15 @@ export default function App() {
                   data-auth-trigger="true"
                   disabled={web3Busy === 'google_auth'}
                   onClick={handleSignInGoogle}
-                  className="hidden sm:flex items-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[36px]"
+                  className="arcade-btn-sm arcade-btn-white hidden sm:flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[38px]"
                 >
                   <User className="h-3.5 w-3.5 text-sky-600" />
                   {web3Busy === 'google_auth' ? 'Signing in...' : 'Sign in with Google'}
                 </button>
               )}
 
-              {/* 5 Yeti Worlds Preview Selector: neat 5-col single strip on mobile */}
-              <div className="grid w-full grid-cols-5 sm:flex sm:w-auto items-center gap-1 rounded-lg border border-white/12 bg-[#0c1220]/90 p-1">
+              {/* 5 Yeti Worlds Preview Selector: crisp toon-beveled strip */}
+              <div className="arcade-hud grid w-full grid-cols-5 sm:flex sm:w-auto items-center gap-1 rounded-xl p-1">
                 {SCENE_ORDER.map((sid) => {
                   const active = previewSceneId === sid;
                   return (
@@ -1122,10 +1451,10 @@ export default function App() {
                       key={sid}
                       type="button"
                       onClick={() => handleScenePreview(sid)}
-                      className={`rounded-md px-1.5 sm:px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-center transition-colors whitespace-nowrap truncate cursor-pointer touch-manipulation ${
+                      className={`rounded-lg px-1.5 sm:px-2.5 py-1.5 text-[11px] sm:text-xs text-center transition-colors whitespace-nowrap truncate cursor-pointer touch-manipulation ${
                         active
-                          ? 'bg-sky-400 text-slate-950 font-semibold'
-                          : 'text-slate-300 hover:text-white hover:bg-white/5'
+                          ? 'bg-gradient-to-b from-sky-300 to-sky-500 text-slate-950 font-extrabold border-2 border-[#040711] shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_2px_0_#040711]'
+                          : 'text-slate-300 font-semibold border-2 border-transparent hover:text-white hover:bg-white/6'
                       }`}
                     >
                       <span className="lg:hidden">{SCENE_SHORT_NAMES[sid]}</span>
@@ -1137,17 +1466,17 @@ export default function App() {
             </div>
           </header>
 
-          {/* Visible Google Auth Status Banner on Menu Screen */}
+          {/* Visible Status Banner on Menu Screen */}
           {web3Status && (
-            <div className="pointer-events-auto mx-auto mt-2 flex w-full max-w-[340px] sm:max-w-2xl flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-[#0c1220]/95 px-2.5 py-1.5 sm:px-3 sm:py-2 text-[11px] sm:text-xs text-sky-100 shadow-lg">
-              <span className="flex-1 min-w-[140px] leading-snug">{web3Status}</span>
+            <div className="arcade-panel pointer-events-auto mx-auto mt-2 flex w-full max-w-[344px] sm:max-w-2xl flex-wrap items-center justify-between gap-2 rounded-2xl px-3 py-2 sm:px-4 sm:py-2.5 text-[11px] sm:text-xs text-sky-100">
+              <span className="flex-1 min-w-[140px] font-medium leading-snug">{web3Status}</span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {!account && isInEmbeddedIframe() && (
                   <a
                     href={window.location.href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="rounded-lg bg-sky-400 px-2 py-1 sm:px-2.5 sm:py-1.5 text-[11px] font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation"
+                    className="arcade-btn-sm arcade-btn-sky rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer whitespace-nowrap touch-manipulation"
                   >
                     Open in New Tab
                   </a>
@@ -1155,7 +1484,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setWeb3Status(null)}
-                  className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation"
+                  className="arcade-btn-sm arcade-btn-slate rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap touch-manipulation"
                 >
                   Dismiss
                 </button>
@@ -1165,12 +1494,12 @@ export default function App() {
 
           {/* Bottom Unified Action Dock */}
           <footer className="pointer-events-auto mx-auto w-full max-w-2xl">
-            <div className="rounded-2xl border border-white/12 bg-[#0c1220]/92 p-2.5 sm:p-4 shadow-2xl">
-              <div className="mb-2 flex items-center justify-between text-[11px] sm:text-xs text-slate-300 px-1 gap-2">
+            <div className="arcade-panel rounded-2xl p-3 sm:p-4">
+              <div className="mb-2.5 flex items-center justify-between text-[11px] sm:text-xs text-slate-300 px-1 gap-2">
                 <span className="truncate">
-                  Perk: <strong className="text-white">{equippedChar.perkName}</strong>
+                  Perk: <strong className="text-white font-bold">{equippedChar.perkName}</strong>
                   {save.equippedBoosters.length > 0 && (
-                    <span className="ml-1.5 text-amber-300 font-semibold">
+                    <span className="ml-1.5 text-amber-300 font-bold">
                       · {save.equippedBoosters.length} Armed
                     </span>
                   )}
@@ -1180,11 +1509,11 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
                 <button
                   type="button"
                   onClick={handleStartGame}
-                  className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl bg-sky-400 px-5 py-3 sm:py-3.5 font-[var(--font-display)] text-base font-bold text-slate-950 transition-transform active:scale-[0.98] hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation min-h-[46px]"
+                  className="arcade-btn arcade-btn-sky w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl px-5 py-3 sm:py-3.5 font-[var(--font-display)] text-base sm:text-lg font-extrabold tracking-tight cursor-pointer whitespace-nowrap touch-manipulation min-h-[48px]"
                 >
                   <Play className="h-5 w-5 fill-current" />
                   Play Run
@@ -1194,21 +1523,21 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleOpenStore}
-                    className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/12 px-2 sm:px-4 py-2 sm:py-3.5 text-[11px] sm:text-sm font-semibold text-amber-200 transition-colors hover:bg-amber-500/20 cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
+                    className="arcade-btn-sm arcade-btn-gold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 rounded-xl px-2 sm:px-4 py-2 sm:py-3 text-[11px] sm:text-sm font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[46px]"
                   >
-                    <ShoppingBag className="h-4 w-4 text-amber-300 shrink-0" />
+                    <ShoppingBag className="h-4 w-4 shrink-0" />
                     <span>Store</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleOpenCharacter}
-                    className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-xl border border-white/14 bg-white/5 px-2 sm:px-4 py-2 sm:py-3.5 text-[11px] sm:text-sm font-semibold text-white transition-colors hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
+                    className="arcade-btn-sm arcade-btn-slate flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 rounded-xl px-2 sm:px-4 py-2 sm:py-3 text-[11px] sm:text-sm font-bold cursor-pointer whitespace-nowrap touch-manipulation min-h-[46px]"
                   >
                     <User className="h-4 w-4 text-sky-300 shrink-0" />
                     <span>
                       Yetis{' '}
-                      <span className="hidden sm:inline">
+                      <span className="hidden sm:inline text-sky-200">
                         ({CHARACTERS.filter((c) => isCharacterUnlocked(save, c.id)).length}/{CHARACTERS.length})
                       </span>
                     </span>
@@ -1217,26 +1546,26 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleOpenWeb3}
-                    className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-xl border border-sky-400/30 bg-sky-500/10 px-2 sm:px-4 py-2 sm:py-3.5 text-[11px] sm:text-sm font-semibold text-sky-200 transition-colors hover:bg-sky-500/20 cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
+                    className="arcade-btn-sm arcade-btn-walrus flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 rounded-xl px-2 sm:px-4 py-2 sm:py-3 text-[11px] sm:text-sm font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[46px]"
                   >
-                    <Wallet className="h-4 w-4 text-sky-300 shrink-0" />
-                    <span>Rewards</span>
+                    <Wallet className="h-4 w-4 shrink-0" />
+                    <span>Vault</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleOpenSettings}
                     aria-label="Settings"
-                    className="flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-xl border border-white/14 bg-white/5 px-2 sm:px-3.5 py-2 sm:py-3.5 text-[11px] sm:text-sm font-semibold text-white transition-colors hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
+                    className="arcade-btn-sm arcade-btn-slate flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 rounded-xl px-2 sm:px-3.5 py-2 sm:py-3 text-[11px] sm:text-sm font-bold cursor-pointer whitespace-nowrap touch-manipulation min-h-[46px]"
                   >
-                    <Settings className="h-4 w-4 text-slate-300 shrink-0" />
+                    <Settings className="h-4 w-4 text-slate-200 shrink-0" />
                     <span className="sm:hidden">Settings</span>
                   </button>
                 </div>
               </div>
 
               {save.settings.showHints && (
-                <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-400">
+                <div className="mt-2.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-400">
                   <span className="sm:hidden">Swipe to move, jump &amp; slide · Tap to spin</span>
                   <span className="hidden sm:inline">Enter / Space to start</span>
                   <span aria-hidden="true" className="hidden sm:inline">·</span>
@@ -1259,22 +1588,22 @@ export default function App() {
             <button
               type="button"
               onClick={handleGoMenu}
-              className="flex items-center gap-1 rounded-xl border border-white/14 bg-[#0c1220]/90 px-3 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-white/10 transition-colors cursor-pointer touch-manipulation min-h-[40px]"
+              className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-xl px-3 sm:px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer touch-manipulation min-h-[42px]"
             >
               <ChevronLeft className="h-4 w-4" />
               Back
             </button>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={handleOpenStore}
-                className="flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-[#0c1220]/90 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/15 transition-colors cursor-pointer whitespace-nowrap touch-manipulation min-h-[40px]"
+                className="arcade-btn-sm arcade-btn-gold flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[42px]"
               >
                 <ShoppingBag className="h-3.5 w-3.5" />
                 Store
               </button>
-              <div className="rounded-xl border border-white/12 bg-[#0c1220]/90 px-3 py-2 text-xs sm:text-sm font-semibold text-amber-300 tabular-nums flex items-center gap-1.5 whitespace-nowrap">
+              <div className="arcade-hud rounded-xl px-3 py-2 text-xs sm:text-sm font-bold text-amber-300 tabular-nums flex items-center gap-1.5 whitespace-nowrap min-h-[42px]">
                 <Coins className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
                 <span>{save.coinBalance.toLocaleString()}</span>
                 <span className="hidden sm:inline">SUI Coins</span>
@@ -1282,21 +1611,21 @@ export default function App() {
             </div>
           </header>
 
-          {/* Bottom 5-Yeti Roster Dock (compact horizontal strip on mobile so 3D Yeti stays unobstructed) */}
-          <section className="pointer-events-auto mx-auto w-full max-w-4xl rounded-2xl border border-white/12 bg-[#0c1220]/92 p-3 sm:p-4 shadow-2xl">
+          {/* Bottom 5-Yeti Roster Dock */}
+          <section className="arcade-panel pointer-events-auto mx-auto w-full max-w-4xl rounded-2xl p-3 sm:p-4">
             {/* Focused Yeti Details Row */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 sm:gap-2 pb-2.5 mb-2.5 sm:pb-3 sm:mb-3 border-b border-white/10">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h2 className="font-[var(--font-display)] text-base sm:text-lg font-extrabold text-white truncate">
+                  <h2 className="arcade-title font-[var(--font-display)] text-base sm:text-xl font-extrabold text-white truncate">
                     {previewChar.name}
                   </h2>
-                  <span className="text-[11px] sm:text-xs text-slate-400 shrink-0">
-                    {previewChar.tier}
+                  <span className="text-[11px] sm:text-xs font-semibold text-slate-400 shrink-0">
+                    · {previewChar.tier}
                   </span>
                 </div>
                 <p className="text-[11px] sm:text-xs text-slate-300 mt-0.5 line-clamp-2 sm:line-clamp-none">
-                  <span className="font-semibold" style={{ color: previewChar.accentHex }}>
+                  <span className="font-bold" style={{ color: previewChar.accentHex }}>
                     {previewChar.perkName}:
                   </span>{' '}
                   {previewChar.perkDescription}
@@ -1305,11 +1634,11 @@ export default function App() {
 
               <div className="text-[11px] sm:text-xs tabular-nums shrink-0">
                 {save.selectedCharacter === previewChar.id ? (
-                  <span className="font-semibold text-sky-300">Equipped for Next Run</span>
+                  <span className="font-bold text-sky-300">Equipped for Next Run</span>
                 ) : isCharacterUnlocked(save, previewChar.id) ? (
-                  <span className="text-emerald-300 font-semibold">Unlocked</span>
+                  <span className="text-emerald-300 font-bold">Unlocked</span>
                 ) : (
-                  <span className="text-amber-300 font-semibold">
+                  <span className="text-amber-300 font-bold">
                     Needs {Math.max(0, previewChar.unlockCoins - save.lifetimeCoins).toLocaleString()} more SUI
                   </span>
                 )}
@@ -1317,7 +1646,7 @@ export default function App() {
             </div>
 
             {/* 5 Character Cards: smooth horizontal snap strip on mobile, 5-col grid on tablet/desktop */}
-            <div className="flex sm:grid sm:grid-cols-5 gap-2 overflow-x-auto snap-x snap-mandatory touch-pan-x no-scrollbar pb-0.5">
+            <div className="flex sm:grid sm:grid-cols-5 gap-2 overflow-x-auto snap-x snap-mandatory touch-pan-x no-scrollbar pb-1">
               {CHARACTERS.map((char) => {
                 const unlocked = isCharacterUnlocked(save, char.id);
                 const equipped = save.selectedCharacter === char.id;
@@ -1328,12 +1657,12 @@ export default function App() {
                     key={char.id}
                     type="button"
                     onClick={() => handleSelectCharacter(char.id, unlocked)}
-                    className={`min-w-[104px] sm:min-w-0 shrink-0 snap-start flex flex-col items-center rounded-xl border p-2 sm:p-2.5 text-center transition-colors cursor-pointer touch-manipulation ${
+                    className={`arcade-card min-w-[106px] sm:min-w-0 shrink-0 snap-start flex flex-col items-center rounded-xl p-2 sm:p-2.5 text-center transition-transform cursor-pointer touch-manipulation ${
                       previewing
-                        ? 'border-sky-400 bg-sky-500/15'
+                        ? 'ring-2 ring-sky-300 -translate-y-0.5'
                         : unlocked
-                          ? 'border-white/12 bg-white/[0.04] hover:bg-white/[0.08]'
-                          : 'border-white/8 bg-white/[0.02] hover:bg-white/[0.06]'
+                          ? 'hover:-translate-y-0.5'
+                          : 'opacity-85 hover:opacity-100'
                     }`}
                   >
                     <div className="relative">
@@ -1344,22 +1673,22 @@ export default function App() {
                         className={`h-11 w-11 sm:h-14 sm:w-14 ${!unlocked ? 'opacity-65' : ''}`}
                       />
                       {!unlocked && (
-                        <div className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#090d16] border border-white/20">
-                          <Lock className="h-3 w-3 text-amber-300" />
+                        <div className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#070d1b] border-2 border-[#040711] shadow-[0_2px_0_#040711]">
+                          <Lock className="h-2.5 w-2.5 text-amber-300" />
                         </div>
                       )}
                     </div>
 
-                    <div className="mt-1.5 sm:mt-2 font-[var(--font-display)] text-[11px] sm:text-xs font-bold text-white whitespace-nowrap truncate max-w-full">
+                    <div className="mt-1.5 sm:mt-2 font-[var(--font-display)] text-[11px] sm:text-xs font-extrabold text-white whitespace-nowrap truncate max-w-full">
                       {char.name}
                     </div>
                     <div className="mt-0.5 text-[10px] sm:text-[11px] tabular-nums">
                       {equipped ? (
-                        <span className="font-semibold text-sky-300">Equipped</span>
+                        <span className="font-bold text-sky-300">Equipped</span>
                       ) : unlocked ? (
-                        <span className="text-slate-300">Select</span>
+                        <span className="font-semibold text-slate-300">Select</span>
                       ) : (
-                        <span className="text-amber-300">{char.unlockCoins} SUI</span>
+                        <span className="font-bold text-amber-300">{char.unlockCoins} SUI</span>
                       )}
                     </div>
                   </button>
@@ -1383,13 +1712,19 @@ export default function App() {
         />
       )}
 
-      {/* ==================== ACCOUNT & SUI REWARDS HUB ==================== */}
+      {/* ==================== ACCOUNT, SUI REWARDS & WALRUS VAULT ==================== */}
       {screen === 'web3' && (
         <Web3HubOverlay
           save={save}
           account={account}
-          suiBalanceFormatted={suiBalanceFormatted}
+          detectedWallets={detectedWallets}
+          connectedWallet={connectedWallet}
+          onChainSummary={onChainSummary}
+          onChainLoading={onChainLoading}
+          movePackageStatus={movePackageStatus}
           busyAction={web3Busy}
+          pinningCharId={pinningCharId}
+          walrusError={walrusError}
           statusMessage={web3Status}
           dailyRuns={dailyRuns}
           dailyRunsLoading={dailyRunsLoading}
@@ -1399,62 +1734,130 @@ export default function App() {
           onSignInGoogle={handleSignInGoogle}
           onSignOutGoogle={handleSignOutGoogle}
           onSwitchNetwork={handleSwitchNetwork}
-          onSaveSuiIdentifier={handleSaveSuiIdentifier}
-          onRefreshBalance={handleRefreshBalance}
+          onConnectWallet={handleConnectWallet}
+          onDisconnectWallet={handleDisconnectWallet}
+          onRefreshOnChainState={handleRefreshOnChainState}
+          onVerifyMovePackage={handleVerifyMovePackage}
+          onClearMovePackage={handleClearMovePackage}
+          onCreateRunnerPass={handleCreateRunnerPass}
           onClaimCoins={handleClaimCoins}
           onSubmitScore={handleSubmitScore}
           onMintYetiNft={handleMintYetiNft}
+          onPinYetiWalrus={handlePinYetiWalrus}
+          onClearWalrusError={() => setWalrusError(null)}
         />
       )}
 
-      {/* ==================== SETTINGS SCREEN ==================== */}
+      {/* ==================== SETTINGS MODAL ==================== */}
       {screen === 'settings' && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/75 p-4">
-          <div className="w-full max-w-[330px] sm:max-w-md max-h-[78dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-3.5 sm:p-6 shadow-2xl">
-            <div className="flex items-center justify-between pb-4 border-b border-white/10">
-              <h2 className="font-[var(--font-display)] text-xl font-bold text-white">Settings</h2>
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#040711]/78 p-3.5 sm:p-4">
+          <div className="arcade-panel w-full max-w-[344px] sm:max-w-md max-h-[80dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl p-4 sm:p-6">
+            <div className="flex items-center justify-between gap-2 pb-3.5 border-b border-white/10">
+              <div className="flex items-center gap-2">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl border-2 border-[#040711] bg-gradient-to-b from-sky-300 to-sky-500 text-slate-950 shadow-[0_2px_0_#040711]">
+                  <Settings className="h-4 w-4" />
+                </div>
+                <h2 className="arcade-title font-[var(--font-display)] text-xl font-extrabold text-white">
+                  Settings
+                </h2>
+              </div>
               <button
                 type="button"
                 onClick={handleGoMenu}
-                className="flex items-center gap-1 rounded-lg border border-white/12 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+                className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-bold cursor-pointer touch-manipulation min-h-[36px]"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
                 Back
               </button>
             </div>
 
-            <div className="mt-5 space-y-5">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm font-semibold text-white">Background Beats</div>
-                  <div className="text-xs text-slate-400">
-                    Instrumental beats matched to each world
+            <div className="mt-4 space-y-4">
+              {/* Audio & Interface Switch Board */}
+              <div className="arcade-card rounded-2xl p-3 sm:p-3.5 divide-y divide-white/8">
+                <div className="flex items-center justify-between gap-3 pb-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-[#040711] bg-[#0c162b] text-emerald-300">
+                      <Music className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-white leading-tight">Background Beats</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        World-synced lofi groove
+                      </div>
+                    </div>
                   </div>
+                  <ArcadeToggle
+                    checked={save.settings.musicEnabled}
+                    onChange={handleToggleMusic}
+                    ariaLabel="Toggle background beats"
+                    onLabel="On"
+                    offLabel="Off"
+                    accent="emerald"
+                  />
                 </div>
-                <button
-                  type="button"
-                  onClick={handleToggleMusic}
-                  className={`flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                    save.settings.musicEnabled
-                      ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-                      : 'border-white/12 bg-white/5 text-slate-400'
-                  }`}
-                >
-                  <Music className="h-4 w-4" />
-                  {save.settings.musicEnabled ? 'On' : 'Off'}
-                </button>
+
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-[#040711] bg-[#0c162b] text-sky-300">
+                      {save.settings.sfxEnabled ? (
+                        <Volume2 className="h-4 w-4" />
+                      ) : (
+                        <VolumeX className="h-4 w-4 text-slate-500" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-white leading-tight">Sound Effects</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        Jumps, coins &amp; slashes
+                      </div>
+                    </div>
+                  </div>
+                  <ArcadeToggle
+                    checked={save.settings.sfxEnabled}
+                    onChange={handleToggleSfx}
+                    ariaLabel="Toggle sound effects"
+                    onLabel="On"
+                    offLabel="Off"
+                    accent="sky"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-[#040711] bg-[#0c162b] text-amber-300">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-white leading-tight">Control Hints</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        Key &amp; swipe guide bar
+                      </div>
+                    </div>
+                  </div>
+                  <ArcadeToggle
+                    checked={save.settings.showHints}
+                    onChange={handleToggleHints}
+                    ariaLabel="Toggle control hints"
+                    onLabel="Shown"
+                    offLabel="Hidden"
+                    accent="sky"
+                  />
+                </div>
               </div>
 
+              {/* Beat Style Pad Deck */}
               <div>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-sm font-semibold text-white">Beat Style</div>
-                  <span className="text-[11px] font-medium text-emerald-300">
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <div className="font-[var(--font-display)] text-sm font-extrabold text-white">
+                    Beat Style Deck
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-300 truncate max-w-[58%]">
                     {save.settings.musicEnabled
-                      ? `Now Playing: ${getMusicBeatLabel(save.settings.musicBeat, previewSceneId)}`
+                      ? getMusicBeatLabel(save.settings.musicBeat, previewSceneId)
                       : 'Muted'}
                   </span>
                 </div>
-                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <div className="mt-2 grid grid-cols-2 gap-2">
                   {MUSIC_BEATS.map((beat) => {
                     const active = save.settings.musicBeat === beat.id;
                     return (
@@ -1462,19 +1865,27 @@ export default function App() {
                         key={beat.id}
                         type="button"
                         onClick={() => handleSelectMusicBeat(beat.id)}
-                        className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                        className={`arcade-btn-sm rounded-xl px-2.5 py-2 text-left cursor-pointer touch-manipulation ${
                           active
-                            ? 'border-emerald-400/60 bg-emerald-500/18 text-white'
-                            : 'border-white/10 bg-[#070b15] text-slate-300 hover:border-white/20 hover:text-white'
+                            ? 'arcade-btn-emerald'
+                            : 'arcade-btn-slate text-slate-200'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1">
-                          <span className="text-xs font-bold truncate">{beat.name}</span>
-                          <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                          <span className="text-xs font-extrabold truncate">{beat.name}</span>
+                          <span
+                            className={`text-[10px] font-[var(--font-mono)] font-bold shrink-0 ${
+                              active ? 'text-emerald-950/80' : 'text-slate-400'
+                            }`}
+                          >
                             {beat.bpmLabel}
                           </span>
                         </div>
-                        <div className="mt-0.5 text-[10px] text-slate-400 truncate">
+                        <div
+                          className={`mt-0.5 text-[10px] font-semibold truncate ${
+                            active ? 'text-emerald-950/85' : 'text-slate-400'
+                          }`}
+                        >
                           {beat.genre}
                         </div>
                       </button>
@@ -1483,56 +1894,18 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm font-semibold text-white">Sound Effects</div>
-                  <div className="text-xs text-slate-400">Synth audio for jumps, coins, and stunts</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleToggleSfx}
-                  className={`flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                    save.settings.sfxEnabled
-                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                      : 'border-white/12 bg-white/5 text-slate-400'
-                  }`}
-                >
-                  {save.settings.sfxEnabled ? (
-                    <>
-                      <Volume2 className="h-4 w-4" /> On
-                    </>
-                  ) : (
-                    <>
-                      <VolumeX className="h-4 w-4" /> Off
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm font-semibold text-white">Control Hints</div>
-                  <div className="text-xs text-slate-400">Show key and touch controls bar</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleToggleHints}
-                  className={`rounded-lg border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                    save.settings.showHints
-                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                      : 'border-white/12 bg-white/5 text-slate-400'
-                  }`}
-                >
-                  {save.settings.showHints ? 'Visible' : 'Hidden'}
-                </button>
-              </div>
-
+              {/* Difficulty Plaques */}
               <div>
-                <div className="text-sm font-semibold text-white">Difficulty</div>
-                <div className="mt-1 text-xs text-slate-400">
-                  Adjusts starting speed, lives, and score multiplier
+                <div className="flex items-baseline justify-between gap-2 px-0.5">
+                  <div className="font-[var(--font-display)] text-sm font-extrabold text-white">
+                    Difficulty
+                  </div>
+                  <span className="text-[11px] font-semibold text-sky-300 tabular-nums">
+                    {DIFFICULTIES[save.settings.difficulty].lives} lives ·{' '}
+                    {DIFFICULTIES[save.settings.difficulty].scoreMultiplier}x score
+                  </span>
                 </div>
-                <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-xl bg-[#070b15] p-1 border border-white/10">
+                <div className="arcade-well mt-2 grid grid-cols-3 gap-1.5 rounded-xl p-1.5">
                   {(['easy', 'normal', 'hard'] as DifficultyId[]).map((diffId) => {
                     const cfg = DIFFICULTIES[diffId];
                     const active = save.settings.difficulty === diffId;
@@ -1541,10 +1914,10 @@ export default function App() {
                         key={diffId}
                         type="button"
                         onClick={() => handleSelectDifficulty(diffId)}
-                        className={`rounded-lg py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                        className={`rounded-lg py-2 text-xs font-extrabold transition-colors cursor-pointer touch-manipulation ${
                           active
-                            ? 'bg-sky-400 text-slate-950'
-                            : 'text-slate-300 hover:text-white hover:bg-white/5'
+                            ? 'arcade-btn-sm arcade-btn-sky'
+                            : 'text-slate-300 hover:text-white hover:bg-white/6'
                         }`}
                       >
                         {cfg.label}
@@ -1552,38 +1925,39 @@ export default function App() {
                     );
                   })}
                 </div>
-                <div className="mt-1.5 text-xs text-sky-300/90">
+                <div className="mt-1.5 px-0.5 text-[11px] text-slate-300">
                   {DIFFICULTIES[save.settings.difficulty].description}
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-white/10">
+              {/* Danger Zone: Two-Step Reset Guard */}
+              <div className="pt-3.5 border-t border-white/10">
                 {!confirmReset ? (
                   <button
                     type="button"
                     onClick={() => setConfirmReset(true)}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 py-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                    className="arcade-btn-sm arcade-btn-slate flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-bold text-rose-300 cursor-pointer touch-manipulation min-h-[42px]"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Reset Saved Progress
                   </button>
                 ) : (
-                  <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3">
-                    <p className="text-xs text-rose-200 text-center">
+                  <div className="arcade-well rounded-xl border-rose-500/45 p-3">
+                    <p className="text-xs font-semibold text-rose-200 text-center">
                       Clear lifetime SUI coins, high score, and unlocked Yetis?
                     </p>
                     <div className="mt-2.5 flex gap-2">
                       <button
                         type="button"
                         onClick={handleConfirmReset}
-                        className="flex-1 rounded-lg bg-rose-500 py-2 text-xs font-bold text-white hover:bg-rose-400 cursor-pointer"
+                        className="arcade-btn-sm arcade-btn-rose flex-1 rounded-xl py-2 text-xs font-extrabold cursor-pointer touch-manipulation min-h-[38px]"
                       >
                         Confirm Reset
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmReset(false)}
-                        className="flex-1 rounded-lg border border-white/15 bg-white/5 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 cursor-pointer"
+                        className="arcade-btn-sm arcade-btn-slate flex-1 rounded-xl py-2 text-xs font-bold cursor-pointer touch-manipulation min-h-[38px]"
                       >
                         Cancel
                       </button>
@@ -1602,7 +1976,7 @@ export default function App() {
           {/* Top HUD Row */}
           <div className="flex items-start justify-between gap-2 sm:gap-3">
             {/* Left: Active Yeti Portrait + Score, Distance & SUI Coins */}
-            <div className="flex items-center gap-2 sm:gap-2.5 rounded-xl border border-white/12 bg-[#0b101d]/88 px-2.5 py-1.5 sm:px-3 sm:py-2 min-w-0">
+            <div className="arcade-hud flex items-center gap-2 sm:gap-2.5 rounded-2xl px-2.5 py-1.5 sm:px-3.5 sm:py-2 min-w-0">
               <CharacterAvatar
                 src={activeRunChar.portraitUrl}
                 alt={activeRunChar.name}
@@ -1610,13 +1984,13 @@ export default function App() {
                 className="h-10 w-10 hidden sm:block"
               />
               <div className="min-w-[84px] sm:min-w-[132px]">
-                <div className="font-[var(--font-mono)] text-lg sm:text-2xl font-bold leading-none text-white tabular-nums">
+                <div className="arcade-title font-[var(--font-mono)] text-lg sm:text-2xl font-extrabold leading-none text-white tabular-nums">
                   {hud.score.toLocaleString()}
                 </div>
-                <div className="mt-1 flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-slate-300 tabular-nums">
+                <div className="mt-1 flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-slate-300 tabular-nums font-semibold">
                   <span>{hud.distance.toLocaleString()}m</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="flex items-center gap-0.5 sm:gap-1 text-amber-300 font-semibold">
+                  <span aria-hidden="true" className="text-slate-500">·</span>
+                  <span className="flex items-center gap-0.5 sm:gap-1 text-amber-300 font-bold">
                     <Coins className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
                     {hud.runCoins}
                   </span>
@@ -1625,14 +1999,14 @@ export default function App() {
             </div>
 
             {/* Center: Current Scene & Zone Progress (Desktop) */}
-            <div className="hidden sm:flex flex-col items-center rounded-xl border border-white/12 bg-[#0b101d]/88 px-4 py-2 min-w-[170px]">
-              <span className="text-xs font-semibold tracking-wide text-slate-100">
+            <div className="arcade-hud hidden sm:flex flex-col items-center rounded-2xl px-4 py-2 min-w-[178px]">
+              <span className="font-[var(--font-display)] text-xs font-extrabold tracking-wide text-white">
                 {hud.sceneName}
               </span>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+              <div className="arcade-meter-track mt-1.5 h-2 w-full overflow-hidden rounded-full">
                 <div
-                  className="h-full bg-sky-400 transition-transform duration-150 origin-left"
-                  style={{ transform: `scaleX(${Math.max(0.03, hud.sceneProgress)})` }}
+                  className="h-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-transform duration-150 origin-left"
+                  style={{ transform: `scaleX(${Math.max(0.04, hud.sceneProgress)})` }}
                 />
               </div>
             </div>
@@ -1640,7 +2014,7 @@ export default function App() {
             {/* Right: Lives, Void Shield, Music & Pause */}
             <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
               <div
-                className="flex items-center gap-1 sm:gap-1.5 rounded-xl border border-white/12 bg-[#0b101d]/88 px-2 py-2 sm:px-3 sm:py-2.5"
+                className="arcade-hud flex items-center gap-1 sm:gap-1.5 rounded-xl px-2.5 py-2 sm:px-3 sm:py-2.5"
                 aria-label={`${hud.lives} of ${hud.maxLives} lives remaining`}
               >
                 {Array.from({ length: hud.maxLives }).map((_, idx) => (
@@ -1648,14 +2022,14 @@ export default function App() {
                     key={idx}
                     className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${
                       idx < hud.lives
-                        ? 'fill-rose-500 text-rose-400'
+                        ? 'fill-rose-500 text-rose-300 drop-shadow-[0_1px_0_#040711]'
                         : 'fill-slate-800 text-slate-600'
                     }`}
                   />
                 ))}
                 {hud.shields > 0 && (
                   <Shield
-                    className="h-3.5 w-3.5 sm:h-4 sm:w-4 fill-violet-400/30 text-violet-300 ml-0.5"
+                    className="h-3.5 w-3.5 sm:h-4 sm:w-4 fill-violet-400/40 text-violet-200 ml-0.5"
                     aria-label="Void Shield active"
                   />
                 )}
@@ -1670,10 +2044,8 @@ export default function App() {
                     ? `Beat: ${getMusicBeatLabel(save.settings.musicBeat, hud.sceneId)}`
                     : 'Beats Muted'
                 }
-                className={`flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border transition-colors cursor-pointer touch-manipulation ${
-                  save.settings.musicEnabled
-                    ? 'border-emerald-400/45 bg-[#0b101d]/88 text-emerald-300 hover:bg-emerald-500/15'
-                    : 'border-white/12 bg-[#0b101d]/88 text-slate-500 hover:text-slate-300 hover:bg-white/10'
+                className={`arcade-btn-sm flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl cursor-pointer touch-manipulation ${
+                  save.settings.musicEnabled ? 'arcade-btn-emerald' : 'arcade-btn-slate text-slate-400'
                 }`}
               >
                 <Music className="h-4 w-4" />
@@ -1683,7 +2055,7 @@ export default function App() {
                 type="button"
                 onClick={handleTogglePause}
                 aria-label={screen === 'paused' ? 'Resume game' : 'Pause game'}
-                className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border border-white/12 bg-[#0b101d]/88 text-white hover:bg-white/10 transition-colors cursor-pointer touch-manipulation"
+                className="arcade-btn-sm arcade-btn-slate flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl text-white cursor-pointer touch-manipulation"
               >
                 {screen === 'paused' ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
               </button>
@@ -1692,13 +2064,13 @@ export default function App() {
 
           {/* Slim Mobile World & Portal Progress Strip */}
           <div className="mt-1.5 flex sm:hidden items-center justify-center">
-            <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0b101d]/80 px-2.5 py-1">
-              <span className="text-[10px] font-semibold tracking-wide text-slate-200 whitespace-nowrap">
+            <div className="arcade-hud flex items-center gap-2 rounded-xl px-2.5 py-1">
+              <span className="font-[var(--font-display)] text-[10px] font-extrabold tracking-wide text-white whitespace-nowrap">
                 {hud.sceneName}
               </span>
-              <div className="h-1 w-16 overflow-hidden rounded-full bg-white/15">
+              <div className="arcade-meter-track h-1.5 w-16 overflow-hidden rounded-full">
                 <div
-                  className="h-full bg-sky-400 transition-transform duration-150 origin-left"
+                  className="h-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-transform duration-150 origin-left"
                   style={{ transform: `scaleX(${Math.max(0.04, hud.sceneProgress)})` }}
                 />
               </div>
@@ -1708,25 +2080,25 @@ export default function App() {
           {/* Center-Top Notifications */}
           <div className="flex flex-col items-center gap-1.5 sm:gap-2 mt-1.5 sm:mt-2">
             {hud.portalDestination && (
-              <div className="rounded-xl border border-sky-300/50 bg-[#0b101d]/92 px-3.5 py-1 sm:px-4 sm:py-1.5 font-[var(--font-display)] text-[11px] sm:text-xs font-bold tracking-wider uppercase text-sky-200">
+              <div className="arcade-hud rounded-xl px-3.5 py-1.5 sm:px-4 font-[var(--font-display)] text-[11px] sm:text-xs font-extrabold tracking-wider uppercase text-sky-200">
                 Portal Ahead · {hud.portalDestination}
               </div>
             )}
 
             {hud.sceneToast && (
-              <div className="rounded-xl border border-sky-400/35 bg-[#0b101d]/90 px-4 py-1 sm:px-5 sm:py-1.5 font-[var(--font-display)] text-sm sm:text-base font-bold text-sky-200 tracking-tight">
+              <div className="arcade-hud rounded-xl px-4 py-1.5 sm:px-5 font-[var(--font-display)] text-sm sm:text-base font-extrabold text-sky-200 tracking-tight">
                 {hud.sceneToast}
               </div>
             )}
 
             {hud.stuntBanner && (
-              <div className="rounded-lg border border-amber-400/35 bg-[#0b101d]/90 px-3 py-1 text-[11px] sm:text-xs font-bold text-amber-300 tracking-wide text-center max-w-[90vw] truncate">
+              <div className="arcade-hud rounded-xl px-3.5 py-1 text-[11px] sm:text-xs font-extrabold text-amber-300 tracking-wide text-center max-w-[90vw] truncate">
                 {hud.stuntBanner}
               </div>
             )}
 
             {hud.villainThreat > 0.58 && hud.starRemaining <= 0 && (
-              <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-[#1a0b14]/92 px-3 py-1 text-[11px] font-bold tracking-wider uppercase text-rose-300">
+              <div className="arcade-hud flex items-center gap-1.5 rounded-xl border-rose-500/70 px-3.5 py-1 text-[11px] font-extrabold tracking-wider uppercase text-rose-300">
                 <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
                 Hunter Closing In
               </div>
@@ -1734,16 +2106,16 @@ export default function App() {
 
             <div className="flex flex-wrap items-center justify-center gap-2">
               {hud.swordRemaining > 0 && (
-                <div className="flex items-center gap-2 rounded-xl border border-sky-400/40 bg-[#0b101d]/90 px-2.5 py-1 sm:px-3 sm:py-1.5">
+                <div className="arcade-hud flex items-center gap-2 rounded-xl px-2.5 py-1.5 sm:px-3">
                   <Sword className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-sky-300" />
                   <div className="w-20 sm:w-24">
-                    <div className="flex justify-between text-[10px] sm:text-[11px] font-semibold text-sky-200 tabular-nums">
+                    <div className="flex justify-between text-[10px] sm:text-[11px] font-bold text-sky-200 tabular-nums">
                       <span>Sword</span>
                       <span>{hud.swordRemaining.toFixed(1)}s</span>
                     </div>
-                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+                    <div className="arcade-meter-track mt-1 h-2 w-full overflow-hidden rounded-full">
                       <div
-                        className="h-full bg-sky-400 origin-left"
+                        className="h-full bg-gradient-to-r from-sky-400 to-cyan-300 origin-left"
                         style={{
                           transform: `scaleX(${Math.max(0, hud.swordRemaining / hud.swordDuration)})`,
                         }}
@@ -1754,16 +2126,16 @@ export default function App() {
               )}
 
               {hud.starRemaining > 0 && (
-                <div className="flex items-center gap-2 rounded-xl border border-amber-400/40 bg-[#0b101d]/90 px-2.5 py-1 sm:px-3 sm:py-1.5">
+                <div className="arcade-hud flex items-center gap-2 rounded-xl px-2.5 py-1.5 sm:px-3">
                   <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-amber-300" />
                   <div className="w-20 sm:w-24">
-                    <div className="flex justify-between text-[10px] sm:text-[11px] font-semibold text-amber-200 tabular-nums">
+                    <div className="flex justify-between text-[10px] sm:text-[11px] font-bold text-amber-200 tabular-nums">
                       <span>Star Flight</span>
                       <span>{hud.starRemaining.toFixed(1)}s</span>
                     </div>
-                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+                    <div className="arcade-meter-track mt-1 h-2 w-full overflow-hidden rounded-full">
                       <div
-                        className="h-full bg-amber-400 origin-left"
+                        className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 origin-left"
                         style={{
                           transform: `scaleX(${Math.max(0, hud.starRemaining / hud.starDuration)})`,
                         }}
@@ -1781,10 +2153,8 @@ export default function App() {
           <div className="flex items-end justify-between gap-2 sm:gap-3">
             {save.settings.showHints ? (
               <div
-                className={`mx-auto rounded-lg border px-3 py-1.5 text-[10px] sm:text-[11px] text-center transition-colors ${
-                  hud.starRemaining > 0
-                    ? 'border-amber-400/35 bg-[#0b101d]/88 text-amber-200'
-                    : 'border-white/10 bg-[#0b101d]/82 text-slate-300'
+                className={`arcade-hud mx-auto rounded-xl px-3 py-1.5 text-[10px] sm:text-[11px] font-semibold text-center ${
+                  hud.starRemaining > 0 ? 'text-amber-200' : 'text-slate-200'
                 }`}
               >
                 {hud.starRemaining > 0 ? (
@@ -1815,7 +2185,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.triggerSlash()}
-                className="pointer-events-auto flex items-center gap-1.5 rounded-xl border border-sky-400/60 bg-sky-500/25 px-4 py-3 text-xs font-bold text-sky-100 active:scale-95 cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[44px]"
+                className="arcade-btn arcade-btn-sky pointer-events-auto flex items-center gap-1.5 rounded-xl px-4 py-3 text-xs font-extrabold cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[46px]"
               >
                 <Sword className="h-4 w-4" />
                 <span>Slash</span>
@@ -1828,33 +2198,33 @@ export default function App() {
 
       {/* ==================== PAUSE MODAL ==================== */}
       {screen === 'paused' && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060a14]/75 p-4">
-          <div className="w-full max-w-[268px] sm:max-w-xs max-h-[78dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-4 sm:p-6 text-center shadow-2xl">
-            <h2 className="font-[var(--font-display)] text-xl sm:text-2xl font-extrabold text-white">
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#040711]/78 p-4">
+          <div className="arcade-panel w-full max-w-[276px] sm:max-w-xs max-h-[78dvh] sm:max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl p-4 sm:p-6 text-center">
+            <h2 className="arcade-title font-[var(--font-display)] text-xl sm:text-2xl font-extrabold text-white">
               Paused
             </h2>
-            <p className="mt-1 text-xs text-slate-400">
+            <p className="mt-1 text-xs font-semibold text-slate-300 tabular-nums">
               {activeRunChar.name} · {hud.sceneName} · {hud.distance.toLocaleString()}m
             </p>
-            <div className="mt-4 sm:mt-5 flex flex-col gap-2 sm:gap-2.5">
+            <div className="mt-4 sm:mt-5 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={handleTogglePause}
-                className="rounded-xl bg-sky-400 py-2.5 sm:py-3 text-sm font-bold text-slate-950 hover:bg-sky-300 cursor-pointer touch-manipulation"
+                className="arcade-btn arcade-btn-sky rounded-xl py-2.5 sm:py-3 font-[var(--font-display)] text-sm font-extrabold cursor-pointer touch-manipulation min-h-[44px]"
               >
                 Resume Run
               </button>
               <button
                 type="button"
                 onClick={handleStartGame}
-                className="rounded-xl border border-white/14 bg-white/5 py-2.5 sm:py-3 text-sm font-semibold text-white hover:bg-white/10 cursor-pointer touch-manipulation"
+                className="arcade-btn-sm arcade-btn-slate rounded-xl py-2.5 sm:py-3 text-sm font-bold cursor-pointer touch-manipulation min-h-[44px]"
               >
                 Restart
               </button>
               <button
                 type="button"
                 onClick={handleGoMenu}
-                className="rounded-xl border border-white/10 py-2 sm:py-2.5 text-xs font-semibold text-slate-300 hover:bg-white/5 cursor-pointer touch-manipulation"
+                className="arcade-btn-sm arcade-btn-slate rounded-xl py-2 sm:py-2.5 text-xs font-bold text-slate-300 cursor-pointer touch-manipulation min-h-[40px]"
               >
                 Main Menu
               </button>
@@ -1865,54 +2235,54 @@ export default function App() {
 
       {/* ==================== GAME OVER MODAL ==================== */}
       {screen === 'gameover' && lastRun && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060a14]/78 p-4">
-          <div className="w-full max-w-[308px] sm:max-w-sm max-h-[80dvh] sm:max-h-[90dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border border-white/14 bg-[#0d1424] p-4 sm:p-6 shadow-2xl">
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#040711]/80 p-4">
+          <div className="arcade-panel w-full max-w-[316px] sm:max-w-sm max-h-[80dvh] sm:max-h-[90dvh] overflow-y-auto overscroll-contain touch-pan-y rounded-2xl p-4 sm:p-6">
             <div className="text-center">
               {lastRun.isNewBest && (
-                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300 mb-1">
+                <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-amber-300 mb-1">
                   <Trophy className="h-3.5 w-3.5" />
                   New High Score
                 </div>
               )}
-              <h2 className="font-[var(--font-display)] text-2xl sm:text-3xl font-extrabold text-white">
+              <h2 className="arcade-title font-[var(--font-display)] text-2xl sm:text-3xl font-extrabold text-white">
                 Run Complete
               </h2>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs font-semibold text-slate-300">
                 {activeRunChar.name} · Reached {hud.sceneName}
               </p>
             </div>
 
-            <div className="mt-5 grid grid-cols-3 gap-2 rounded-xl border border-white/10 bg-[#080d19] p-3.5 text-center tabular-nums">
+            <div className="arcade-well mt-4 sm:mt-5 grid grid-cols-3 gap-2 rounded-xl p-3.5 text-center tabular-nums">
               <div>
-                <div className="text-[11px] text-slate-400">Score</div>
-                <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-white">
+                <div className="text-[11px] font-semibold text-slate-400">Score</div>
+                <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-white">
                   {lastRun.score.toLocaleString()}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-400">Distance</div>
-                <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-sky-300">
+                <div className="text-[11px] font-semibold text-slate-400">Distance</div>
+                <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-sky-300">
                   {lastRun.distance.toLocaleString()}m
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-400">SUI Coins</div>
-                <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-amber-300">
+                <div className="text-[11px] font-semibold text-slate-400">SUI Coins</div>
+                <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-amber-300">
                   +{lastRun.runCoins}
                 </div>
               </div>
             </div>
 
-            <div className="mt-3 flex items-center justify-between text-xs text-slate-400 tabular-nums px-1">
-              <span>Best Score: {save.highScore.toLocaleString()}</span>
-              <span>Store Bank: {save.coinBalance.toLocaleString()} SUI</span>
+            <div className="mt-3 flex items-center justify-between text-xs font-semibold text-slate-300 tabular-nums px-1">
+              <span>Best: {save.highScore.toLocaleString()}</span>
+              <span className="text-amber-300">Bank: {save.coinBalance.toLocaleString()} SUI</span>
             </div>
 
-            <div className="mt-5 flex flex-col gap-2.5">
+            <div className="mt-4 sm:mt-5 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={handleStartGame}
-                className="flex items-center justify-center gap-2 rounded-xl bg-sky-400 py-3.5 font-[var(--font-display)] text-base font-bold text-slate-950 hover:bg-sky-300 cursor-pointer"
+                className="arcade-btn arcade-btn-sky flex items-center justify-center gap-2 rounded-xl py-3 sm:py-3.5 font-[var(--font-display)] text-base font-extrabold cursor-pointer touch-manipulation min-h-[48px]"
               >
                 <Play className="h-4 w-4 fill-current" />
                 Play Again
@@ -1922,7 +2292,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleOpenStore}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/12 py-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer whitespace-nowrap"
+                  className="arcade-btn-sm arcade-btn-gold flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
                 >
                   <ShoppingBag className="h-3.5 w-3.5" />
                   Store
@@ -1930,17 +2300,17 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleOpenWeb3}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/30 bg-sky-500/10 py-2.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 cursor-pointer whitespace-nowrap"
+                  className="arcade-btn-sm arcade-btn-walrus flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[44px]"
                 >
                   <Wallet className="h-3.5 w-3.5" />
-                  Claim On-Chain
+                  Vault &amp; Claim
                 </button>
               </div>
 
               <button
                 type="button"
                 onClick={handleGoMenu}
-                className="rounded-xl border border-white/14 bg-white/5 py-3 text-sm font-semibold text-white hover:bg-white/10 cursor-pointer"
+                className="arcade-btn-sm arcade-btn-slate rounded-xl py-2.5 sm:py-3 text-sm font-bold cursor-pointer touch-manipulation min-h-[44px]"
               >
                 Main Menu
               </button>

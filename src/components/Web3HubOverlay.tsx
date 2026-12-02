@@ -1,31 +1,50 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Cloud,
   Coins,
   Copy,
   Crown,
-  Edit3,
+  Database,
+  Droplets,
   ExternalLink,
+  FileJson,
+  Image as ImageIcon,
+  Link2,
   LogOut,
+  Package,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Trophy,
+  Unplug,
+  UploadCloud,
   User as UserIcon,
+  Wallet,
 } from 'lucide-react';
+import type { ConnectedSuiWallet, DetectedSuiWallet } from '../blockchain/suiWallet';
 import {
-  LOFI_MOVE_PACKAGE_ID,
   fetchSuiNetworkHealth,
   formatSuiIdentifier,
   getExplorerAddressUrl,
+  getExplorerObjectUrl,
   getExplorerTxUrl,
   getMoveCallSnippet,
+  getTestnetFaucetUrl,
   isSuiAddress,
-  isValidSuiIdentifier,
-  normalizeSuiIdentifier,
+  type MovePackageStatus,
+  type OnChainAccountSummary,
   type SuiNetworkHealth,
 } from '../blockchain/walletService';
+import {
+  fetchWalrusMetadataJson,
+  getWalrusAggregatorUrl,
+  getWalruscanBlobUrl,
+  shortenBlobId,
+} from '../blockchain/walrusService';
 import { isInEmbeddedIframe, type GoogleAccountProfile } from '../firebase';
 import { CHARACTERS, getCharacterById } from '../game/config';
 import { isCharacterUnlocked } from '../game/storage';
@@ -36,17 +55,17 @@ import type {
   SuiNetworkId,
 } from '../game/types';
 
-export type PendingSuiAction =
-  | { type: 'claim_coins' }
-  | { type: 'submit_score' }
-  | { type: 'mint_yeti'; charId: CharacterId }
-  | { type: 'edit_only' };
-
 interface Web3HubOverlayProps {
   save: SaveData;
   account: GoogleAccountProfile | null;
-  suiBalanceFormatted: string | null;
+  detectedWallets: DetectedSuiWallet[];
+  connectedWallet: ConnectedSuiWallet | null;
+  onChainSummary: OnChainAccountSummary | null;
+  onChainLoading: boolean;
+  movePackageStatus: MovePackageStatus | null;
   busyAction: string | null;
+  pinningCharId: CharacterId | null;
+  walrusError: string | null;
   statusMessage: string | null;
   dailyRuns: DailyLeaderboardEntry[];
   dailyRunsLoading: boolean;
@@ -56,11 +75,17 @@ interface Web3HubOverlayProps {
   onSignInGoogle: () => void;
   onSignOutGoogle: () => void;
   onSwitchNetwork: (network: SuiNetworkId) => void;
-  onSaveSuiIdentifier: (identifier: string) => Promise<void>;
-  onRefreshBalance: () => void;
-  onClaimCoins: (overrideIdentifier?: string) => void;
-  onSubmitScore: (overrideIdentifier?: string) => void;
-  onMintYetiNft: (charId: CharacterId, overrideIdentifier?: string) => void;
+  onConnectWallet: (wallet: DetectedSuiWallet) => void;
+  onDisconnectWallet: () => void;
+  onRefreshOnChainState: () => void;
+  onVerifyMovePackage: (packageId: string) => Promise<void>;
+  onClearMovePackage: () => void;
+  onCreateRunnerPass: () => void;
+  onClaimCoins: () => void;
+  onSubmitScore: () => void;
+  onMintYetiNft: (charId: CharacterId) => void;
+  onPinYetiWalrus: (charId: CharacterId) => void;
+  onClearWalrusError: () => void;
 }
 
 function formatRelativeAge(timestampMs: number): string {
@@ -90,14 +115,14 @@ function RunnerAvatar({
         alt={displayName}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="h-8 w-8 shrink-0 rounded-lg border border-white/15 object-cover"
+        className="h-8 w-8 shrink-0 rounded-lg border-2 border-[#040711] object-cover"
       />
     );
   }
 
   return (
     <div
-      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/15 font-[var(--font-display)] text-[11px] font-extrabold text-slate-950"
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-2 border-[#040711] font-[var(--font-display)] text-[11px] font-extrabold text-slate-950"
       style={{ backgroundColor: accentHex }}
     >
       {displayName.slice(0, 2).toUpperCase()}
@@ -131,8 +156,14 @@ function GoogleLogo({ className = 'h-4 w-4' }: { className?: string }) {
 export function Web3HubOverlay({
   save,
   account,
-  suiBalanceFormatted,
+  detectedWallets,
+  connectedWallet,
+  onChainSummary,
+  onChainLoading,
+  movePackageStatus,
   busyAction,
+  pinningCharId,
+  walrusError,
   statusMessage,
   dailyRuns,
   dailyRunsLoading,
@@ -142,30 +173,69 @@ export function Web3HubOverlay({
   onSignInGoogle,
   onSignOutGoogle,
   onSwitchNetwork,
-  onSaveSuiIdentifier,
-  onRefreshBalance,
+  onConnectWallet,
+  onDisconnectWallet,
+  onRefreshOnChainState,
+  onVerifyMovePackage,
+  onClearMovePackage,
+  onCreateRunnerPass,
   onClaimCoins,
   onSubmitScore,
   onMintYetiNft,
+  onPinYetiWalrus,
+  onClearWalrusError,
 }: Web3HubOverlayProps) {
   const [health, setHealth] = useState<SuiNetworkHealth | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
-  // On-demand Sui wallet address / .sui name prompt (only shown when needed or editing!)
-  const [pendingAction, setPendingAction] = useState<PendingSuiAction | null>(null);
-  const [suiInput, setSuiInput] = useState(save.blockchain.suiIdentifier || '');
-  const [inputError, setInputError] = useState<string | null>(null);
+  // Move package configuration panel
+  const [showPkgForm, setShowPkgForm] = useState(false);
+  const [pkgInput, setPkgInput] = useState(movePackageStatus?.packageId || '');
+
+  // Inline Walrus JSON Metadata Inspector state
+  const [inspectedCharId, setInspectedCharId] = useState<CharacterId | null>(null);
+  const [inspectedJson, setInspectedJson] = useState<Record<string, unknown> | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
 
   const network = save.blockchain.network;
-  const savedSuiId = save.blockchain.suiIdentifier.trim();
-  const claimableCoins = Math.max(0, save.lifetimeCoins - save.blockchain.claimedCoins);
-  const canSubmitScore =
-    save.highScore > 0 && save.highScore > save.blockchain.onChainBestScore;
+  const walrusPins = save.blockchain.walrusPins ?? {};
+  const pinnedCount = Object.keys(walrusPins).length;
+
+  const verifiedPackageId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
+  const runnerPass = onChainSummary?.runnerPass ?? null;
+  const ownedNftsByChar = new Map(
+    (onChainSummary?.ownedYetiNfts ?? []).map((n) => [n.characterId, n]),
+  );
+
+  const effectiveClaimedCoins = Math.max(
+    save.blockchain.claimedCoins,
+    runnerPass?.claimedLofiCoins ?? 0,
+  );
+  const claimableCoins = Math.max(0, save.lifetimeCoins - effectiveClaimedCoins);
+
+  const effectiveOnChainBest = Math.max(
+    save.blockchain.onChainBestScore,
+    runnerPass?.bestScore ?? 0,
+  );
+  const canSubmitScore = save.highScore > 0 && save.highScore > effectiveOnChainBest;
+
+  // Count only genuine wallet-signed Sui transactions or live owned on-chain NFTs
+  const realOnChainReceipts = save.blockchain.receipts.filter((r) => r.mode === 'wallet');
+  const mintedOnChainCount = CHARACTERS.filter((c) => {
+    const owned = ownedNftsByChar.get(c.id);
+    const localMinted = save.blockchain.mintedNfts[c.id];
+    return Boolean(owned || (localMinted && localMinted.executionKind));
+  }).length;
 
   useEffect(() => {
     setAvatarFailed(false);
   }, [account?.photoURL]);
+
+  useEffect(() => {
+    setPkgInput(movePackageStatus?.packageId || '');
+  }, [movePackageStatus?.packageId, network]);
 
   useEffect(() => {
     let active = true;
@@ -178,85 +248,84 @@ export function Web3HubOverlay({
     };
   }, [network]);
 
-  const handleCopyIdentifier = () => {
-    if (!savedSuiId) return;
-    navigator.clipboard?.writeText(savedSuiId).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+  const copyText = (key: string, text: string) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1500);
   };
 
-  const openSuiPrompt = (action: PendingSuiAction) => {
-    setSuiInput(savedSuiId);
-    setInputError(null);
-    setPendingAction(action);
-  };
-
-  const requestSuiAction = (action: PendingSuiAction) => {
-    if (!account) {
-      onSignInGoogle();
+  const handleToggleInspect = async (charId: CharacterId) => {
+    if (inspectedCharId === charId) {
+      setInspectedCharId(null);
+      setInspectedJson(null);
+      setInspectError(null);
       return;
     }
-    if (!savedSuiId) {
-      openSuiPrompt(action);
+
+    const pin = walrusPins[charId];
+    if (!pin) return;
+
+    setInspectedCharId(charId);
+    setInspectError(null);
+
+    if (pin.metadata) {
+      setInspectedJson(pin.metadata);
       return;
     }
-    if (action.type === 'claim_coins') onClaimCoins();
-    else if (action.type === 'submit_score') onSubmitScore();
-    else if (action.type === 'mint_yeti') onMintYetiNft(action.charId);
+
+    setInspectLoading(true);
+    setInspectedJson(null);
+    try {
+      const liveJson = await fetchWalrusMetadataJson(pin.metadataBlobId);
+      setInspectedJson(liveJson);
+    } catch (err) {
+      setInspectError(
+        err instanceof Error ? err.message : 'Unable to fetch metadata from Walrus right now.',
+      );
+    } finally {
+      setInspectLoading(false);
+    }
   };
 
-  const handlePromptSubmit = async (e: FormEvent) => {
+  const handlePkgSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const normalized = normalizeSuiIdentifier(suiInput);
-    if (!isValidSuiIdentifier(normalized)) {
-      setInputError('Enter a valid Sui address (0x... 66 chars) or a .sui name like yeti.sui');
-      return;
-    }
-    setInputError(null);
-    const nextAction = pendingAction;
-    setPendingAction(null);
-    await onSaveSuiIdentifier(normalized);
-
-    if (nextAction?.type === 'claim_coins') onClaimCoins(normalized);
-    else if (nextAction?.type === 'submit_score') onSubmitScore(normalized);
-    else if (nextAction?.type === 'mint_yeti') onMintYetiNft(nextAction.charId, normalized);
+    if (!pkgInput.trim()) return;
+    await onVerifyMovePackage(pkgInput.trim());
   };
 
-  const promptActionLabel =
-    pendingAction?.type === 'claim_coins'
-      ? `Save & Claim ${claimableCoins.toLocaleString()} Coins`
-      : pendingAction?.type === 'submit_score'
-        ? 'Save & Submit High Score'
-        : pendingAction?.type === 'mint_yeti'
-          ? 'Save & Mint Yeti NFT'
-          : 'Save Sui Address / Name';
+  const inspectedPin = inspectedCharId ? walrusPins[inspectedCharId] : null;
+  const inspectedChar = inspectedCharId ? getCharacterById(inspectedCharId) : null;
+  const needsPassFirst = Boolean(verifiedPackageId && connectedWallet && !runnerPass);
 
   return (
-    <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060a14]/84 p-3.5 sm:p-6">
-      <div className="flex max-h-[78dvh] sm:max-h-[90dvh] w-full max-w-[356px] sm:max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/14 bg-[#0d1424] shadow-2xl">
+    <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#040812]/82 backdrop-blur-[2px] p-3.5 sm:p-6">
+      <div className="arcade-panel flex max-h-[82dvh] sm:max-h-[90dvh] w-full max-w-[356px] sm:max-w-4xl flex-col overflow-hidden rounded-2xl">
         {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5 sm:px-6 sm:py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#040711] bg-[#131f38] px-3 py-2.5 sm:px-6 sm:py-3.5">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onClose}
-              className="flex items-center gap-1 rounded-lg border border-white/14 bg-white/5 px-2 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0 touch-manipulation"
+              className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-xl px-2.5 sm:px-3 py-1.5 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 touch-manipulation min-h-[36px]"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
               Back
             </button>
             <div className="min-w-0">
-              <h2 className="font-[var(--font-display)] text-sm sm:text-xl font-extrabold text-white leading-tight truncate">
-                Account &amp; Sui Rewards
+              <h2 className="arcade-title font-[var(--font-display)] text-sm sm:text-xl font-extrabold text-white leading-tight truncate">
+                Sui &amp; Walrus On-Chain Vault
               </h2>
-              <p className="hidden sm:block text-[11px] text-slate-400">
-                Sign in with Google to sync progress across desktop &amp; mobile. No wallet needed to play.
+              <p className="hidden sm:block text-[11px] text-slate-300/80">
+                Real Sui GraphQL transactions, Wallet Standard signing, and live Walrus Testnet storage
               </p>
             </div>
           </div>
 
           {/* Network Switcher */}
-          <div className="flex items-center gap-1 rounded-xl border border-white/12 bg-[#080d19] p-0.5 sm:p-1 shrink-0">
+          <div className="arcade-well flex items-center gap-1 rounded-xl p-1 shrink-0">
             {(['testnet', 'mainnet'] as SuiNetworkId[]).map((net) => {
               const active = network === net;
               return (
@@ -264,9 +333,9 @@ export function Web3HubOverlay({
                   key={net}
                   type="button"
                   onClick={() => onSwitchNetwork(net)}
-                  className={`rounded-lg px-2 sm:px-3 py-1 sm:py-1.5 text-[10px] sm:text-xs font-semibold capitalize transition-colors cursor-pointer whitespace-nowrap touch-manipulation ${
+                  className={`rounded-lg px-2.5 sm:px-3 py-1 sm:py-1.5 text-[10px] sm:text-xs font-extrabold capitalize transition-all cursor-pointer whitespace-nowrap touch-manipulation ${
                     active
-                      ? 'bg-sky-400 text-slate-950 font-bold'
+                      ? 'arcade-btn-sm arcade-btn-sky'
                       : 'text-slate-300 hover:text-white hover:bg-white/5'
                   }`}
                 >
@@ -278,212 +347,294 @@ export function Web3HubOverlay({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 sm:p-6 space-y-3 sm:space-y-5">
-          {/* Google Account Card */}
-          <section className="rounded-xl border border-white/12 bg-[#111a2e] p-3 sm:p-4">
+        <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 sm:p-6 space-y-3.5 sm:space-y-5">
+          {/* ==================== 1. LIVE SUI WALLET & GRAPHQL CONNECTION ==================== */}
+          <section className="arcade-card rounded-xl p-3 sm:p-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                {account && account.photoURL && !avatarFailed ? (
+                {connectedWallet?.walletIcon ? (
                   <img
-                    src={account.photoURL}
-                    alt={account.displayName}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarFailed(true)}
-                    className="h-11 w-11 shrink-0 rounded-xl border border-sky-400/35 object-cover"
+                    src={connectedWallet.walletIcon}
+                    alt={connectedWallet.walletName}
+                    className="h-11 w-11 shrink-0 rounded-xl border-2 border-[#040711] bg-[#0a1222] p-1 object-contain"
                   />
                 ) : (
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12">
-                    <UserIcon className="h-5 w-5 text-sky-300" />
+                  <div className="arcade-well flex h-11 w-11 shrink-0 items-center justify-center rounded-xl">
+                    <Wallet className="h-5 w-5 text-sky-300" />
                   </div>
                 )}
 
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="font-[var(--font-display)] text-sm font-bold text-white truncate">
-                      {account ? account.displayName : 'Sign in with Google'}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <h3 className="font-[var(--font-display)] text-sm sm:text-base font-extrabold text-white truncate">
+                      {connectedWallet
+                        ? `${connectedWallet.walletName} Connected`
+                        : 'Connect Sui Wallet'}
                     </h3>
-                    {account && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-300">
-                        <Cloud className="h-3 w-3" />
-                        Cloud Synced
+                    {connectedWallet && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        Live Signer
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
-                    <span className="truncate max-w-[240px]">
-                      {account
-                        ? account.email || 'Google Account connected'
-                        : 'Save high scores, Yetis & coins across desktop and mobile'}
-                    </span>
+
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] sm:text-xs text-slate-300/85 tabular-nums">
+                    {connectedWallet ? (
+                      <span className="font-[var(--font-mono)] font-bold text-sky-300">
+                        {formatSuiIdentifier(connectedWallet.address)}
+                      </span>
+                    ) : (
+                      <span>Sign real Sui transactions on {network} with zero mock fallbacks</span>
+                    )}
                     <span aria-hidden="true">·</span>
-                    <span>
+                    <span className="font-[var(--font-mono)] text-[11px] text-slate-300">
                       {health === null
-                        ? 'Checking Sui RPC...'
+                        ? 'Connecting Sui GraphQL...'
                         : health.reachable && health.checkpoint
-                          ? `Sui #${Number(health.checkpoint).toLocaleString()}`
-                          : 'Sui RPC offline'}
+                          ? `Checkpoint #${Number(health.checkpoint).toLocaleString()}${health.epoch ? ` · Epoch ${health.epoch}` : ''}`
+                          : 'Sui GraphQL unreachable'}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {!account ? (
+              {/* Connected Wallet Controls */}
+              {connectedWallet && (
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    data-auth-trigger="true"
-                    disabled={busyAction !== null}
-                    onClick={onSignInGoogle}
-                    className="flex items-center justify-center gap-2.5 rounded-xl bg-white px-4 py-2.5 text-xs font-bold text-slate-900 hover:bg-slate-100 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap min-h-[42px] touch-manipulation"
+                    onClick={() => copyText('wallet_addr', connectedWallet.address)}
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap"
                   >
-                    <GoogleLogo className="h-4 w-4" />
-                    {busyAction === 'google_auth' ? 'Signing in...' : 'Sign in with Google'}
+                    {copiedKey === 'wallet_addr' ? (
+                      <Check className="h-3 w-3 text-emerald-300" />
+                    ) : (
+                      <Copy className="h-3 w-3 text-slate-300" />
+                    )}
+                    {copiedKey === 'wallet_addr' ? 'Copied' : 'Copy'}
                   </button>
-                ) : (
+
+                  <a
+                    href={getExplorerAddressUrl(network, connectedWallet.address)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-sky-300 whitespace-nowrap"
+                  >
+                    SuiScan
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+
+                  <button
+                    type="button"
+                    disabled={onChainLoading}
+                    onClick={onRefreshOnChainState}
+                    title="Refresh on-chain balance & owned objects"
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap tabular-nums"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${onChainLoading ? 'animate-spin' : ''}`} />
+                    {onChainSummary?.suiBalanceFormatted ?? '0.0000 SUI'}
+                  </button>
+
+                  {network === 'testnet' && (
+                    <a
+                      href={getTestnetFaucetUrl(connectedWallet.address)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="arcade-btn-sm arcade-btn-walrus flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap"
+                    >
+                      <Droplets className="h-3 w-3" />
+                      Get Testnet SUI
+                    </a>
+                  )}
+
                   <button
                     type="button"
                     disabled={busyAction !== null}
-                    onClick={onSignOutGoogle}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/14 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                    onClick={onDisconnectWallet}
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-rose-300 cursor-pointer whitespace-nowrap"
                   >
-                    <LogOut className="h-3.5 w-3.5" />
-                    Sign Out
+                    <Unplug className="h-3 w-3" />
+                    Disconnect
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
-            {/* Optional Sui Address / .sui Name Bar (shown quietly when signed in) */}
-            {account && (
-              <div className="mt-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-t border-white/10 pt-3.5">
-                <div className="text-xs text-slate-300">
-                  <span className="text-slate-400">Reward Destination: </span>
-                  {savedSuiId ? (
-                    <span className="font-[var(--font-mono)] font-semibold text-sky-300">
-                      {formatSuiIdentifier(savedSuiId)}
-                    </span>
-                  ) : (
-                    <span className="text-slate-400">
-                      Optional — we only ask for your Sui address or .sui name when claiming or minting
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {savedSuiId && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleCopyIdentifier}
-                        className="flex items-center gap-1 rounded-lg border border-white/12 bg-[#080d19] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/5 cursor-pointer whitespace-nowrap"
-                      >
-                        {copied ? (
-                          <Check className="h-3 w-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="h-3 w-3 text-slate-400" />
-                        )}
-                        {copied ? 'Copied' : 'Copy'}
-                      </button>
-
-                      {isSuiAddress(savedSuiId) && (
-                        <a
-                          href={getExplorerAddressUrl(network, savedSuiId)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-white/10 whitespace-nowrap"
-                        >
-                          SuiScan
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-
-                      {suiBalanceFormatted && (
+            {/* Wallet Picker (shown when no Sui wallet is connected) */}
+            {!connectedWallet && (
+              <div className="mt-3.5 border-t border-white/10 pt-3.5">
+                {detectedWallets.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-bold text-slate-300">
+                      Detected Sui Wallets ({detectedWallets.length})
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {detectedWallets.map((w) => (
                         <button
+                          key={w.id}
                           type="button"
-                          onClick={onRefreshBalance}
-                          title="Refresh Sui balance"
-                          className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/10 cursor-pointer whitespace-nowrap tabular-nums"
+                          disabled={busyAction !== null}
+                          onClick={() => onConnectWallet(w)}
+                          className="arcade-btn-sm arcade-btn-sky flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap min-h-[40px] touch-manipulation"
                         >
-                          <RefreshCw className="h-3 w-3" />
-                          {suiBalanceFormatted}
+                          {w.icon ? (
+                            <img
+                              src={w.icon}
+                              alt={w.name}
+                              className="h-4 w-4 rounded object-contain"
+                            />
+                          ) : (
+                            <Wallet className="h-4 w-4" />
+                          )}
+                          {busyAction === `connect_${w.id}` ? 'Connecting...' : `Connect ${w.name}`}
                         </button>
-                      )}
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => openSuiPrompt({ type: 'edit_only' })}
-                    className="flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/20 cursor-pointer whitespace-nowrap"
-                  >
-                    <Edit3 className="h-3 w-3" />
-                    {savedSuiId ? 'Change Sui Address' : 'Add Sui Address / .sui'}
-                  </button>
-                </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="arcade-well flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl p-3">
+                    <div className="text-xs text-slate-300">
+                      <span className="font-bold text-white">No Sui browser wallet detected.</span>{' '}
+                      Install a Sui Wallet Standard extension to sign real on-chain transactions (Walrus Testnet pinning below still works with zero wallet).
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <a
+                        href="https://slush.app/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="arcade-btn-sm arcade-btn-sky flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap"
+                      >
+                        Get Slush
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                      <a
+                        href="https://suiet.app/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                      >
+                        Get Suiet
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
-            {/* On-Demand Sui Wallet Address or .sui Name Input Form */}
-            {pendingAction && (
-              <form
-                onSubmit={handlePromptSubmit}
-                className="mt-3.5 rounded-xl border border-sky-400/40 bg-[#080d19] p-3.5 space-y-2.5"
-              >
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    Where should we send your Sui rewards?
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    Paste your Sui wallet address (<span className="font-[var(--font-mono)]">0x...</span>) or enter your <span className="font-[var(--font-mono)]">.sui</span> SuiNS name — no wallet extension connection needed.
-                  </p>
-                </div>
+            {/* Execution Mode & YetiRunnerPass Status Bar */}
+            <div className="mt-3.5 border-t border-white/10 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-[11px] sm:text-xs text-slate-300 min-w-0">
+                <span className="font-bold text-white">Execution Engine: </span>
+                {verifiedPackageId ? (
+                  <span className="text-emerald-300 font-bold">
+                    Move Contract Live ({formatSuiIdentifier(verifiedPackageId)}::yeti_game)
+                  </span>
+                ) : (
+                  <span className="text-teal-300 font-bold">
+                    Live Sui PTB + Walrus Proof Anchoring
+                  </span>
+                )}
+                {runnerPass && (
+                  <span className="ml-1.5 text-slate-300 tabular-nums">
+                    · Pass{' '}
+                    <a
+                      href={getExplorerObjectUrl(network, runnerPass.objectId)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-[var(--font-mono)] text-sky-300 hover:underline"
+                    >
+                      {formatSuiIdentifier(runnerPass.objectId)}
+                    </a>
+                  </span>
+                )}
+              </div>
 
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {needsPassFirst && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={onCreateRunnerPass}
+                    className="arcade-btn-sm arcade-btn-emerald flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer whitespace-nowrap"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    {busyAction === 'create_pass' ? 'Minting Pass...' : 'Create Runner Pass'}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowPkgForm((v) => !v)}
+                  className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                >
+                  <Package className="h-3 w-3 text-sky-300" />
+                  {verifiedPackageId ? 'Change Move Package' : 'Link Move Package'}
+                </button>
+              </div>
+            </div>
+
+            {/* Expandable Live Move Package Verifier */}
+            {showPkgForm && (
+              <form
+                onSubmit={handlePkgSubmit}
+                className="arcade-well mt-3 rounded-xl p-3 space-y-2.5"
+              >
+                <div className="text-xs font-extrabold text-white">
+                  Verify Published <span className="font-[var(--font-mono)] text-sky-300">lofi_yeti_runner</span> Package on Sui {network}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Publish <span className="font-[var(--font-mono)]">contracts/lofi_yeti_runner</span> via{' '}
+                  <span className="font-[var(--font-mono)] text-slate-200">sui client publish --gas-budget 100000000</span>, then paste the resulting Package ID below. We verify it live on Sui GraphQL before activating Move entry calls.
+                </p>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     type="text"
-                    value={suiInput}
-                    onChange={(e) => {
-                      setSuiInput(e.target.value);
-                      setInputError(null);
-                    }}
-                    placeholder="yeti.sui or 0x..."
+                    value={pkgInput}
+                    onChange={(e) => setPkgInput(e.target.value)}
+                    placeholder="0x... published Sui Move Package ID"
                     autoComplete="off"
                     spellCheck={false}
-                    className="flex-1 rounded-lg border border-white/15 bg-[#0f172a] px-3 py-2.5 font-[var(--font-mono)] text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                    className="flex-1 rounded-xl border-2 border-[#040711] bg-[#0e172c] px-3 py-2 font-[var(--font-mono)] text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                   />
-                  <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+                  <div className="flex gap-1.5 shrink-0">
                     <button
                       type="submit"
-                      className="w-full sm:w-auto rounded-lg bg-sky-400 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation"
+                      disabled={busyAction !== null || !pkgInput.trim()}
+                      className="arcade-btn-sm arcade-btn-sky rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap"
                     >
-                      {promptActionLabel}
+                      {busyAction === 'verify_pkg' ? 'Verifying...' : 'Verify On-Chain'}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPendingAction(null);
-                        setInputError(null);
-                      }}
-                      className="w-full sm:w-auto rounded-lg border border-white/14 bg-white/5 px-3 py-2.5 text-xs font-semibold text-slate-300 hover:bg-white/10 cursor-pointer whitespace-nowrap touch-manipulation"
-                    >
-                      Cancel
-                    </button>
+                    {verifiedPackageId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClearMovePackage();
+                          setPkgInput('');
+                        }}
+                        className="arcade-btn-sm arcade-btn-slate rounded-xl px-3 py-2 text-xs font-bold text-rose-300 cursor-pointer whitespace-nowrap"
+                      >
+                        Reset
+                      </button>
+                    )}
                   </div>
                 </div>
-
-                {inputError && <p className="text-[11px] font-medium text-rose-300">{inputError}</p>}
+                {movePackageStatus?.error && (
+                  <p className="text-[11px] font-semibold text-rose-300">{movePackageStatus.error}</p>
+                )}
               </form>
             )}
 
             {statusMessage && (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+              <div className="arcade-well mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs text-sky-200">
                 <span>{statusMessage}</span>
                 {!account && isInEmbeddedIframe() && (
                   <a
                     href={window.location.href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="rounded-md bg-sky-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-sky-300 cursor-pointer whitespace-nowrap touch-manipulation shrink-0"
+                    className="arcade-btn-sm arcade-btn-sky rounded-lg px-2.5 py-1 text-[11px] font-extrabold whitespace-nowrap touch-manipulation shrink-0"
                   >
                     Open in New Tab
                   </a>
@@ -492,352 +643,206 @@ export function Web3HubOverlay({
             )}
           </section>
 
-          {/* Community Daily Top Run Leaderboard (Rolling 24-Hour Window) */}
-          <section className="rounded-xl border border-white/12 bg-[#111a2e] p-4">
+          {/* ==================== 2. WALRUS VAULT & ON-CHAIN YETI NFT MINTING ==================== */}
+          <section className="arcade-card rounded-xl p-3 sm:p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
-              <div className="flex items-center gap-2.5">
-                <Crown className="h-4 w-4 text-amber-300 shrink-0" />
-                <div>
-                  <h3 className="font-[var(--font-display)] text-sm font-bold text-white leading-tight">
-                    Daily Top Run
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Database className="h-4 w-4 text-teal-300 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white leading-tight">
+                    Lofi Mystic Yeti Vault · Walrus Testnet &amp; Sui Mint
                   </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Top 10 community scores · Rolling 24-hour window
+                  <p className="text-[11px] text-slate-300/80">
+                    Pin portraits &amp; Sui Display JSON to Walrus (zero wallet) and mint verifiable Sui on-chain proofs / NFTs
                   </p>
                 </div>
               </div>
-
-              <button
-                type="button"
-                disabled={dailyRunsLoading}
-                onClick={onRefreshDailyRuns}
-                className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#080d19] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/5 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className={`h-3 w-3 ${dailyRunsLoading ? 'animate-spin' : ''}`} />
-                {dailyRunsLoading ? 'Updating...' : 'Refresh'}
-              </button>
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300 tabular-nums shrink-0">
+                <span className="text-teal-300 font-bold">{pinnedCount}/{CHARACTERS.length} Pinned</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-emerald-300 font-bold">
+                  {mintedOnChainCount}/{CHARACTERS.length} On-Chain
+                </span>
+              </div>
             </div>
 
-            {dailyRunsError ? (
-              <div className="mt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-lg border border-rose-400/25 bg-rose-500/10 px-3.5 py-3 text-xs text-rose-200">
-                <span>{dailyRunsError}</span>
+            {walrusError && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+                <span>{walrusError}</span>
                 <button
                   type="button"
-                  onClick={onRefreshDailyRuns}
-                  className="rounded-lg border border-rose-300/35 bg-rose-400/15 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-400/25 cursor-pointer whitespace-nowrap shrink-0"
+                  onClick={onClearWalrusError}
+                  className="arcade-btn-sm arcade-btn-slate rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer whitespace-nowrap"
                 >
-                  Try Again
+                  Dismiss
                 </button>
               </div>
-            ) : dailyRunsLoading && dailyRuns.length === 0 ? (
-              <div className="mt-3 space-y-2">
-                {[0, 1, 2].map((idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center justify-between rounded-lg border border-white/8 bg-[#080d19] px-3 py-2.5"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="h-4 w-6 rounded bg-white/10" />
-                      <div className="h-8 w-8 rounded-lg bg-white/10" />
-                      <div className="space-y-1.5">
-                        <div className="h-3 w-28 rounded bg-white/10" />
-                        <div className="h-2.5 w-20 rounded bg-white/8" />
-                      </div>
-                    </div>
-                    <div className="h-4 w-16 rounded bg-white/10" />
-                  </div>
-                ))}
-              </div>
-            ) : dailyRuns.length === 0 ? (
-              <div className="mt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-white/8 bg-[#080d19] px-4 py-4">
-                <div>
-                  <div className="text-xs font-semibold text-white">
-                    No runs posted in the last 24 hours yet
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    {account
-                      ? 'Complete a run to claim #1 on today’s community leaderboard.'
-                      : 'Sign in with Google and complete a run to claim #1 on today’s board.'}
-                  </p>
-                </div>
-                {!account && (
-                  <button
-                    type="button"
-                    data-auth-trigger="true"
-                    disabled={busyAction !== null}
-                    onClick={onSignInGoogle}
-                    className="flex items-center justify-center gap-2 rounded-lg bg-white px-3.5 py-2 text-xs font-bold text-slate-900 hover:bg-slate-100 cursor-pointer whitespace-nowrap shrink-0 touch-manipulation"
-                  >
-                    <GoogleLogo className="h-3.5 w-3.5" />
-                    Sign in to Compete
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 space-y-1.5">
-                {dailyRuns.slice(0, 10).map((entry, idx) => {
-                  const rank = idx + 1;
-                  const isMe = account?.uid === entry.uid;
-                  const charCfg = getCharacterById(entry.characterId);
-                  const rankColor =
-                    rank === 1
-                      ? 'text-amber-300'
-                      : rank === 2
-                        ? 'text-slate-200'
-                        : rank === 3
-                          ? 'text-orange-300'
-                          : 'text-slate-400';
-
-                  return (
-                    <div
-                      key={entry.id}
-                      className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 transition-colors ${
-                        isMe
-                          ? 'border-sky-400/45 bg-sky-500/10'
-                          : rank === 1
-                            ? 'border-amber-400/30 bg-amber-500/[0.06]'
-                            : 'border-white/8 bg-[#080d19]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                        <span
-                          className={`w-6 text-center font-[var(--font-mono)] text-xs font-extrabold tabular-nums shrink-0 ${rankColor}`}
-                        >
-                          #{rank}
-                        </span>
-
-                        <RunnerAvatar
-                          photoURL={entry.photoURL}
-                          displayName={entry.displayName}
-                          accentHex={charCfg.accentHex}
-                        />
-
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="text-xs font-bold text-white truncate">
-                              {entry.displayName}
-                            </span>
-                            {isMe && (
-                              <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300 shrink-0">
-                                You
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                            <span className="font-semibold" style={{ color: charCfg.accentHex }}>
-                              {charCfg.name}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="capitalize">{entry.difficulty}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{formatRelativeAge(entry.createdAtMs)}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="text-right font-[var(--font-mono)] tabular-nums shrink-0">
-                        <div className="text-xs sm:text-sm font-extrabold text-white">
-                          {entry.score.toLocaleString()}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {entry.distance.toLocaleString()}m
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
             )}
 
-            {!account && dailyRuns.length > 0 && (
-              <p className="mt-2.5 text-[11px] text-slate-400">
-                Sign in with Google to automatically post your completed runs to the 24-hour leaderboard.
-              </p>
-            )}
-          </section>
-
-          {/* Reward Claim + Leaderboard Proof Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <section className="flex flex-col justify-between rounded-xl border border-white/12 bg-[#111a2e] p-4">
-              <div>
-                <div className="flex items-center gap-2 text-amber-300">
-                  <Coins className="h-4 w-4" />
-                  <h3 className="font-[var(--font-display)] text-sm font-bold text-white">
-                    Claim Run Rewards
-                  </h3>
-                </div>
-                <p className="mt-1 text-xs text-slate-400">
-                  Record your earned SUI Runner Coins to your Google account and Sui address or .sui name.
-                </p>
-
-                <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-white/8 bg-[#080d19] p-3 tabular-nums">
-                  <div>
-                    <div className="text-[11px] text-slate-400">Claimable Now</div>
-                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-amber-300">
-                      {claimableCoins.toLocaleString()}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Claimed Total</div>
-                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-white">
-                      {save.blockchain.claimedCoins.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                data-auth-trigger={!account ? 'true' : undefined}
-                disabled={(account !== null && claimableCoins <= 0) || busyAction !== null}
-                onClick={() => requestSuiAction({ type: 'claim_coins' })}
-                className={`mt-3.5 w-full rounded-xl py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                  (!account || claimableCoins > 0) && busyAction === null
-                    ? 'bg-amber-400 text-slate-950 hover:bg-amber-300 cursor-pointer'
-                    : 'border border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
-                }`}
-              >
-                {busyAction === 'claim_coins'
-                  ? 'Recording Claim...'
-                  : !account
-                    ? 'Sign in with Google to Claim'
-                    : claimableCoins <= 0
-                      ? 'All Earned Coins Claimed'
-                      : `Claim ${claimableCoins.toLocaleString()} Coins`}
-              </button>
-            </section>
-
-            <section className="flex flex-col justify-between rounded-xl border border-white/12 bg-[#111a2e] p-4">
-              <div>
-                <div className="flex items-center gap-2 text-sky-300">
-                  <Trophy className="h-4 w-4" />
-                  <h3 className="font-[var(--font-display)] text-sm font-bold text-white">
-                    Verified High Score
-                  </h3>
-                </div>
-                <p className="mt-1 text-xs text-slate-400">
-                  Submit your best run score and distance to your Sui leaderboard record.
-                </p>
-
-                <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-white/8 bg-[#080d19] p-3 tabular-nums">
-                  <div>
-                    <div className="text-[11px] text-slate-400">Best Score</div>
-                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-sky-300">
-                      {save.highScore.toLocaleString()}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-slate-400">Verified On-Chain</div>
-                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-bold text-white">
-                      {save.blockchain.onChainBestScore.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                data-auth-trigger={!account ? 'true' : undefined}
-                disabled={(account !== null && !canSubmitScore) || busyAction !== null}
-                onClick={() => requestSuiAction({ type: 'submit_score' })}
-                className={`mt-3.5 w-full rounded-xl py-2.5 text-xs font-bold transition-colors whitespace-nowrap ${
-                  (!account || canSubmitScore) && busyAction === null
-                    ? 'bg-sky-400 text-slate-950 hover:bg-sky-300 cursor-pointer'
-                    : 'border border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
-                }`}
-              >
-                {busyAction === 'submit_score'
-                  ? 'Submitting Score...'
-                  : !account
-                    ? 'Sign in with Google to Submit'
-                    : !canSubmitScore
-                      ? save.highScore === 0
-                        ? 'Complete a Run First'
-                        : 'High Score Already Verified'
-                      : `Submit ${save.highScore.toLocaleString()} Score`}
-              </button>
-            </section>
-          </div>
-
-          {/* Mint Unlocked Yetis as Sui NFTs */}
-          <section className="rounded-xl border border-white/12 bg-[#111a2e] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
-              <div className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-violet-300" />
-                <h3 className="font-[var(--font-display)] text-sm font-bold text-white">
-                  Lofi Mystic Yeti Collectibles (Sui Move)
-                </h3>
-              </div>
-              <span className="text-[11px] text-slate-400 tabular-nums">
-                {Object.keys(save.blockchain.mintedNfts).length}/{CHARACTERS.length} Minted
-              </span>
-            </div>
-
-            <div className="mt-3 grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <div className="mt-3 grid grid-cols-1 sm:grid-cols-5 gap-2.5">
               {CHARACTERS.map((char) => {
                 const unlocked = isCharacterUnlocked(save, char.id);
-                const minted = save.blockchain.mintedNfts[char.id];
+                const ownedOnChainNft = ownedNftsByChar.get(char.id);
+                const localMinted = save.blockchain.mintedNfts[char.id];
+                const hasRealOnChainMint = Boolean(
+                  ownedOnChainNft || (localMinted && localMinted.executionKind),
+                );
+                const pin = walrusPins[char.id];
                 const isMinting = busyAction === `mint_${char.id}`;
+                const isPinning = pinningCharId === char.id;
+                const isInspecting = inspectedCharId === char.id;
 
                 return (
                   <div
                     key={char.id}
-                    className={`flex flex-col items-center rounded-xl border p-3 text-center ${
-                      minted
-                        ? 'border-emerald-400/40 bg-emerald-500/8'
-                        : 'border-white/10 bg-[#0b1120]'
+                    className={`arcade-well flex flex-col justify-between rounded-xl p-3 text-center transition-colors ${
+                      hasRealOnChainMint
+                        ? 'ring-1 ring-emerald-400/60'
+                        : pin
+                          ? 'ring-1 ring-teal-400/55'
+                          : ''
                     }`}
                   >
-                    <img
-                      src={char.portraitUrl}
-                      alt={char.name}
-                      referrerPolicy="no-referrer"
-                      className={`h-14 w-14 rounded-xl object-contain bg-[#070b15] p-1 border border-white/10 ${
-                        !unlocked ? 'opacity-50' : ''
-                      }`}
-                    />
-                    <div className="mt-2 font-[var(--font-display)] text-xs font-bold text-white truncate max-w-full">
-                      {char.name}
-                    </div>
-                    <div className="mt-0.5 text-[10px] text-slate-400 truncate max-w-full">
-                      {char.tier}
+                    <div className="flex flex-col items-center">
+                      <img
+                        src={char.portraitUrl}
+                        alt={char.name}
+                        referrerPolicy="no-referrer"
+                        className={`h-14 w-14 rounded-xl object-contain bg-[#0c1428] p-1 border-2 border-[#040711] ${
+                          !unlocked ? 'opacity-50' : ''
+                        }`}
+                      />
+                      <div className="mt-2 font-[var(--font-display)] text-xs font-extrabold text-white truncate max-w-full">
+                        {char.name}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400 truncate max-w-full">
+                        {char.tier}
+                      </div>
                     </div>
 
-                    <div className="mt-2.5 w-full">
-                      {minted ? (
-                        !LOFI_MOVE_PACKAGE_ID.startsWith('0x0') ? (
-                          <a
-                            href={getExplorerTxUrl(minted.network, minted.digest)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 whitespace-nowrap"
-                          >
-                            <Check className="h-3 w-3" />
-                            Minted
-                          </a>
-                        ) : (
-                          <span className="flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-bold text-emerald-300 whitespace-nowrap">
-                            <Check className="h-3 w-3" />
-                            Recorded
-                          </span>
-                        )
-                      ) : unlocked ? (
-                        <button
-                          type="button"
-                          data-auth-trigger={!account ? 'true' : undefined}
-                          disabled={busyAction !== null}
-                          onClick={() => requestSuiAction({ type: 'mint_yeti', charId: char.id })}
-                          className={`w-full rounded-lg py-1.5 text-[11px] font-bold whitespace-nowrap ${
-                            busyAction === null
-                              ? 'bg-sky-400 text-slate-950 hover:bg-sky-300 cursor-pointer'
-                              : 'border border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
-                          }`}
-                        >
-                          {isMinting ? 'Minting...' : account ? 'Mint NFT' : 'Sign in'}
-                        </button>
+                    <div className="mt-2.5 w-full space-y-1.5">
+                      {unlocked ? (
+                        <>
+                          {pin ? (
+                            <div className="space-y-1.5 text-left sm:text-center">
+                              <div className="flex items-center justify-center gap-1 text-[10px] font-extrabold text-teal-300">
+                                <Check className="h-3 w-3 shrink-0" />
+                                <span>Pinned · {pin.epochs} epochs</span>
+                              </div>
+                              <div className="flex items-center justify-center gap-1">
+                                <span
+                                  className="font-[var(--font-mono)] text-[10px] text-slate-300 truncate max-w-[106px]"
+                                  title={pin.metadataBlobId}
+                                >
+                                  {shortenBlobId(pin.metadataBlobId)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(`blob_${char.id}`, pin.metadataBlobId)}
+                                  aria-label={`Copy ${char.name} Walrus Blob ID`}
+                                  className="rounded p-0.5 text-slate-400 hover:text-teal-300 cursor-pointer"
+                                >
+                                  {copiedKey === `blob_${char.id}` ? (
+                                    <Check className="h-3 w-3 text-emerald-300" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-1">
+                                <a
+                                  href={pin.portraitUrl || getWalrusAggregatorUrl(pin.portraitBlobId)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="arcade-btn-sm arcade-btn-slate flex items-center justify-center gap-1 rounded-lg py-1 text-[10px] font-bold text-teal-200 whitespace-nowrap"
+                                >
+                                  <ImageIcon className="h-2.5 w-2.5" />
+                                  Art
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleInspect(char.id)}
+                                  className="arcade-btn-sm arcade-btn-slate flex items-center justify-center gap-1 rounded-lg py-1 text-[10px] font-bold text-sky-200 cursor-pointer whitespace-nowrap"
+                                >
+                                  <FileJson className="h-2.5 w-2.5" />
+                                  JSON
+                                  {isInspecting ? (
+                                    <ChevronUp className="h-2.5 w-2.5" />
+                                  ) : (
+                                    <ChevronDown className="h-2.5 w-2.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={pinningCharId !== null}
+                              onClick={() => onPinYetiWalrus(char.id)}
+                              className="arcade-btn-sm arcade-btn-walrus flex w-full items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-extrabold whitespace-nowrap cursor-pointer touch-manipulation"
+                            >
+                              <UploadCloud className="h-3.5 w-3.5 shrink-0" />
+                              {isPinning ? 'Pinning...' : 'Pin Walrus'}
+                            </button>
+                          )}
+
+                          {ownedOnChainNft ? (
+                            <a
+                              href={getExplorerObjectUrl(network, ownedOnChainNft.objectId)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="arcade-btn-sm arcade-btn-emerald flex w-full items-center justify-center gap-1 rounded-xl py-1.5 text-[10px] font-extrabold whitespace-nowrap"
+                            >
+                              <Check className="h-3 w-3" />
+                              View Sui NFT
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          ) : hasRealOnChainMint && localMinted ? (
+                            <a
+                              href={
+                                localMinted.executionKind === 'move_contract' &&
+                                isSuiAddress(localMinted.objectId)
+                                  ? getExplorerObjectUrl(localMinted.network, localMinted.objectId)
+                                  : getExplorerTxUrl(localMinted.network, localMinted.digest)
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="arcade-btn-sm arcade-btn-emerald flex w-full items-center justify-center gap-1 rounded-xl py-1.5 text-[10px] font-extrabold whitespace-nowrap"
+                            >
+                              <Check className="h-3 w-3" />
+                              SuiScan Tx
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!connectedWallet || busyAction !== null}
+                              onClick={() => onMintYetiNft(char.id)}
+                              title={
+                                connectedWallet
+                                  ? 'Sign a real Sui transaction linked to this Yeti’s Walrus metadata'
+                                  : 'Connect a Sui wallet above to mint on-chain'
+                              }
+                              className={`arcade-btn-sm w-full rounded-xl py-1.5 text-[10px] font-extrabold whitespace-nowrap cursor-pointer touch-manipulation ${
+                                connectedWallet && busyAction === null
+                                  ? 'arcade-btn-sky'
+                                  : 'arcade-btn-slate'
+                              }`}
+                            >
+                              {isMinting
+                                ? 'Signing Sui Tx...'
+                                : !connectedWallet
+                                  ? 'Connect Wallet'
+                                  : verifiedPackageId
+                                    ? 'Mint Sui NFT'
+                                    : 'Mint on Sui'}
+                            </button>
+                          )}
+                        </>
                       ) : (
-                        <span className="block rounded-lg border border-white/8 bg-white/[0.03] py-1.5 text-[11px] text-slate-500 tabular-nums">
-                          Unlock at {char.unlockCoins}
+                        <span className="block py-1.5 text-[11px] font-semibold text-slate-500 tabular-nums">
+                          Unlock at {char.unlockCoins} SUI
                         </span>
                       )}
                     </div>
@@ -845,82 +850,469 @@ export function Web3HubOverlay({
                 );
               })}
             </div>
+
+            {/* Inline Walrus Metadata JSON Inspector Drawer */}
+            {inspectedPin && inspectedChar && (
+              <div className="arcade-well mt-3 rounded-xl p-3 sm:p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+                  <div className="min-w-0">
+                    <div className="font-[var(--font-display)] text-xs font-extrabold text-white">
+                      {inspectedChar.name} · Walrus Testnet Metadata
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-[var(--font-mono)] text-[10px] text-slate-400">
+                      <span>Blob: {shortenBlobId(inspectedPin.metadataBlobId)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Portrait: {shortenBlobId(inspectedPin.portraitBlobId)}</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <a
+                      href={inspectedPin.metadataUrl || getWalrusAggregatorUrl(inspectedPin.metadataBlobId)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="arcade-btn-sm arcade-btn-walrus flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-extrabold whitespace-nowrap"
+                    >
+                      Aggregator JSON
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                    <a
+                      href={getWalruscanBlobUrl(inspectedPin.metadataBlobId)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold text-sky-200 whitespace-nowrap"
+                    >
+                      Walruscan
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setInspectedCharId(null)}
+                      className="arcade-btn-sm arcade-btn-slate rounded-lg px-2 py-1 text-[10px] font-bold cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+
+                {inspectLoading ? (
+                  <p className="text-xs text-slate-400">Loading JSON from Walrus Testnet aggregator...</p>
+                ) : inspectError ? (
+                  <p className="text-xs text-amber-300">{inspectError}</p>
+                ) : inspectedJson ? (
+                  <pre className="max-h-48 overflow-auto rounded-lg bg-[#050914] p-2.5 font-[var(--font-mono)] text-[10px] leading-relaxed text-teal-200/95">
+                    {JSON.stringify(inspectedJson, null, 2)}
+                  </pre>
+                ) : null}
+              </div>
+            )}
           </section>
 
-          {/* Move Contract Info & Recent Transaction Receipts */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <section className="rounded-xl border border-white/12 bg-[#111a2e] p-4">
-              <h3 className="font-[var(--font-display)] text-xs font-bold uppercase tracking-wider text-slate-300">
-                Move Contract Architecture
-              </h3>
-              <div className="mt-2.5 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2 rounded-lg bg-[#080d19] px-3 py-2 border border-white/8">
-                  <span className="text-slate-400">Module</span>
-                  <span className="font-[var(--font-mono)] text-sky-300">
-                    lofi_yeti_runner::yeti_game
-                  </span>
+          {/* ==================== 3. ON-CHAIN REWARDS & HIGH SCORE TRANSACTIONS ==================== */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
+            <section className="arcade-card flex flex-col justify-between rounded-xl p-3.5 sm:p-4">
+              <div>
+                <div className="flex items-center gap-2 text-amber-300">
+                  <Coins className="h-4 w-4" />
+                  <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white">
+                    Claim Run Rewards On-Chain
+                  </h3>
                 </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg bg-[#080d19] px-3 py-2 border border-white/8">
-                  <span className="text-slate-400">Package ID</span>
-                  <span className="font-[var(--font-mono)] text-slate-200 truncate max-w-[60%]">
-                    {LOFI_MOVE_PACKAGE_ID}
-                  </span>
-                </div>
-                <div className="rounded-lg bg-[#080d19] px-3 py-2 border border-white/8 font-[var(--font-mono)] text-[11px] text-slate-300 break-all">
-                  {getMoveCallSnippet()}
+                <p className="mt-1 text-xs text-slate-300/80">
+                  {verifiedPackageId
+                    ? 'Executes claim_run_rewards on your Sui YetiRunnerPass.'
+                    : 'Pins your reward proof on Walrus Testnet and signs a real Sui PTB on-chain.'}
+                </p>
+
+                <div className="arcade-well mt-3 grid grid-cols-2 gap-2 rounded-xl p-3 tabular-nums">
+                  <div>
+                    <div className="text-[11px] text-slate-400">Claimable Now</div>
+                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-amber-300">
+                      {claimableCoins.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-400">On-Chain Claimed</div>
+                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-white">
+                      {effectiveClaimedCoins.toLocaleString()}
+                    </div>
+                  </div>
                 </div>
               </div>
+
+              <button
+                type="button"
+                disabled={!connectedWallet || claimableCoins <= 0 || busyAction !== null}
+                onClick={needsPassFirst ? onCreateRunnerPass : onClaimCoins}
+                className={`arcade-btn-sm mt-3.5 w-full rounded-xl py-2.5 text-xs font-extrabold whitespace-nowrap cursor-pointer touch-manipulation min-h-[42px] ${
+                  connectedWallet && claimableCoins > 0 && busyAction === null
+                    ? 'arcade-btn-gold'
+                    : 'arcade-btn-slate'
+                }`}
+              >
+                {busyAction === 'claim_coins'
+                  ? 'Executing Sui Tx...'
+                  : busyAction === 'create_pass'
+                    ? 'Creating Runner Pass...'
+                    : !connectedWallet
+                      ? 'Connect Sui Wallet to Claim'
+                      : claimableCoins <= 0
+                        ? 'All Earned Coins Claimed'
+                        : needsPassFirst
+                          ? 'Step 1: Create On-Chain Pass'
+                          : `Claim ${claimableCoins.toLocaleString()} Coins On-Chain`}
+              </button>
             </section>
 
-            <section className="rounded-xl border border-white/12 bg-[#111a2e] p-4">
-              <div className="flex items-center justify-between">
-                <h3 className="font-[var(--font-display)] text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Recent Sui Receipts
-                </h3>
+            <section className="arcade-card flex flex-col justify-between rounded-xl p-3.5 sm:p-4">
+              <div>
+                <div className="flex items-center gap-2 text-sky-300">
+                  <Trophy className="h-4 w-4" />
+                  <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white">
+                    Verify High Score On-Chain
+                  </h3>
+                </div>
+                <p className="mt-1 text-xs text-slate-300/80">
+                  {verifiedPackageId
+                    ? 'Submits your best score & distance to your on-chain YetiRunnerPass.'
+                    : 'Pins your high-score proof on Walrus Testnet and anchors it in a real Sui PTB.'}
+                </p>
+
+                <div className="arcade-well mt-3 grid grid-cols-2 gap-2 rounded-xl p-3 tabular-nums">
+                  <div>
+                    <div className="text-[11px] text-slate-400">Best Score</div>
+                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-sky-300">
+                      {save.highScore.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-400">On-Chain Best</div>
+                    <div className="mt-0.5 font-[var(--font-mono)] text-base font-extrabold text-white">
+                      {effectiveOnChainBest.toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!connectedWallet || !canSubmitScore || busyAction !== null}
+                onClick={needsPassFirst ? onCreateRunnerPass : onSubmitScore}
+                className={`arcade-btn-sm mt-3.5 w-full rounded-xl py-2.5 text-xs font-extrabold whitespace-nowrap cursor-pointer touch-manipulation min-h-[42px] ${
+                  connectedWallet && canSubmitScore && busyAction === null
+                    ? 'arcade-btn-sky'
+                    : 'arcade-btn-slate'
+                }`}
+              >
+                {busyAction === 'submit_score'
+                  ? 'Executing Sui Tx...'
+                  : busyAction === 'create_pass'
+                    ? 'Creating Runner Pass...'
+                    : !connectedWallet
+                      ? 'Connect Sui Wallet to Submit'
+                      : !canSubmitScore
+                        ? save.highScore === 0
+                          ? 'Complete a Run First'
+                          : 'High Score Already On-Chain'
+                        : needsPassFirst
+                          ? 'Step 1: Create On-Chain Pass'
+                          : `Submit ${save.highScore.toLocaleString()} On-Chain`}
+              </button>
+            </section>
+          </div>
+
+          {/* ==================== 4. LIVE ON-CHAIN TX LEDGER & MOVE SPEC ==================== */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 sm:gap-4">
+            <section className="arcade-card rounded-xl p-3.5 sm:p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Link2 className="h-3.5 w-3.5 text-emerald-300" />
+                  <h3 className="font-[var(--font-display)] text-xs font-extrabold text-slate-200">
+                    Verified Sui Transactions
+                  </h3>
+                </div>
                 <span className="text-[11px] text-slate-400 tabular-nums">
-                  {save.blockchain.receipts.length} saved
+                  {realOnChainReceipts.length} finalized
                 </span>
               </div>
 
-              {save.blockchain.receipts.length === 0 ? (
+              {realOnChainReceipts.length === 0 ? (
                 <p className="mt-3 text-xs text-slate-400">
-                  No rewards claimed yet. Sign in with Google and claim your earned coins or mint a Yeti to record your first receipt.
+                  No Sui transactions signed yet. Connect a Sui wallet above and claim coins, submit your high score, or mint a Yeti to record a real transaction verifiable on SuiScan.
                 </p>
               ) : (
-                <div className="mt-2.5 space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                  {save.blockchain.receipts.slice(0, 8).map((rcpt) => (
+                <div className="mt-2.5 space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {realOnChainReceipts.slice(0, 10).map((rcpt) => (
                     <div
                       key={rcpt.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#080d19] px-3 py-2 text-xs"
+                      className="arcade-well flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-semibold text-white truncate">{rcpt.summary}</div>
+                        <div className="font-bold text-white truncate">{rcpt.summary}</div>
                         <div className="font-[var(--font-mono)] text-[10px] text-slate-400 truncate">
-                          {rcpt.suiIdentifier ? `${formatSuiIdentifier(rcpt.suiIdentifier)} · ` : ''}
                           {rcpt.digest.slice(0, 12)}... · {rcpt.network}
+                          {rcpt.executionKind === 'move_contract' ? ' · Move' : ' · PTB+Walrus'}
                         </div>
                       </div>
-                      {rcpt.mode === 'wallet' && !LOFI_MOVE_PACKAGE_ID.startsWith('0x0') ? (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {rcpt.walrusBlobId && (
+                          <a
+                            href={getWalruscanBlobUrl(rcpt.walrusBlobId)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center gap-0.5 text-[10px] font-bold text-teal-300 hover:underline whitespace-nowrap"
+                          >
+                            Walrus
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        )}
                         <a
                           href={getExplorerTxUrl(rcpt.network, rcpt.digest)}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="flex items-center gap-1 text-[11px] font-semibold text-sky-300 hover:text-sky-200 whitespace-nowrap shrink-0"
+                          className="flex items-center gap-0.5 text-[11px] font-extrabold text-sky-300 hover:text-sky-200 whitespace-nowrap"
                         >
-                          Explorer
+                          SuiScan
                           <ExternalLink className="h-3 w-3" />
                         </a>
-                      ) : (
-                        <span className="text-[10px] font-semibold text-slate-400 whitespace-nowrap shrink-0">
-                          Cloud Proof
-                        </span>
-                      )}
+                      </div>
                     </div>
                   ))}
                 </div>
               )}
             </section>
+
+            <section className="arcade-card rounded-xl p-3.5 sm:p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5 text-sky-300" />
+                  <h3 className="font-[var(--font-display)] text-xs font-extrabold text-slate-200">
+                    Sui Move Contract &amp; GraphQL Endpoints
+                  </h3>
+                </div>
+                <span
+                  className={`text-[10px] font-extrabold ${
+                    verifiedPackageId ? 'text-emerald-300' : 'text-teal-300'
+                  }`}
+                >
+                  {verifiedPackageId ? 'Move Verified' : 'PTB Active'}
+                </span>
+              </div>
+              <div className="mt-2.5 space-y-2 text-xs">
+                <div className="arcade-well flex items-center justify-between gap-2 rounded-lg px-3 py-2">
+                  <span className="text-slate-400">Module</span>
+                  <span className="font-[var(--font-mono)] text-sky-300">
+                    lofi_yeti_runner::yeti_game
+                  </span>
+                </div>
+                <div className="arcade-well flex items-center justify-between gap-2 rounded-lg px-3 py-2">
+                  <span className="text-slate-400">Package ID</span>
+                  <span className="font-[var(--font-mono)] text-slate-200 truncate max-w-[62%]">
+                    {verifiedPackageId ?? 'Not linked (using native Sui PTB)'}
+                  </span>
+                </div>
+                <div className="arcade-well rounded-lg px-3 py-2 font-[var(--font-mono)] text-[11px] text-slate-300 break-all">
+                  {getMoveCallSnippet(verifiedPackageId)}
+                </div>
+              </div>
+            </section>
           </div>
+
+          {/* ==================== 5. GOOGLE CLOUD SYNC & 24H DAILY TOP RUN ==================== */}
+          <section className="arcade-card rounded-xl p-3 sm:p-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
+              <div className="flex items-center gap-3 min-w-0">
+                {account && account.photoURL && !avatarFailed ? (
+                  <img
+                    src={account.photoURL}
+                    alt={account.displayName}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarFailed(true)}
+                    className="h-9 w-9 shrink-0 rounded-xl border-2 border-[#040711] object-cover"
+                  />
+                ) : (
+                  <div className="arcade-well flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
+                    <UserIcon className="h-4 w-4 text-sky-300" />
+                  </div>
+                )}
+
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white truncate">
+                      {account ? `${account.displayName} · Cloud Save` : 'Google Cloud Sync & Daily Board'}
+                    </h3>
+                    {account && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+                        <Cloud className="h-3 w-3" />
+                        Synced
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    {account
+                      ? account.email || 'Progress & runs synced across devices'
+                      : 'Optional cross-device save & 24-hour community leaderboard'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {!account ? (
+                  <button
+                    type="button"
+                    data-auth-trigger="true"
+                    disabled={busyAction !== null}
+                    onClick={onSignInGoogle}
+                    className="arcade-btn-sm arcade-btn-white flex items-center justify-center gap-2 rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap min-h-[38px] touch-manipulation"
+                  >
+                    <GoogleLogo className="h-3.5 w-3.5" />
+                    {busyAction === 'google_auth' ? 'Signing in...' : 'Sign in with Google'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={onSignOutGoogle}
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold cursor-pointer whitespace-nowrap min-h-[36px] touch-manipulation"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    Sign Out
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={dailyRunsLoading}
+                  onClick={onRefreshDailyRuns}
+                  className="arcade-btn-sm arcade-btn-slate flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap min-h-[36px]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${dailyRunsLoading ? 'animate-spin' : ''}`} />
+                  {dailyRunsLoading ? 'Updating...' : 'Refresh Board'}
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-3">
+              <div className="flex items-center gap-2 mb-2">
+                <Crown className="h-4 w-4 text-amber-300 shrink-0" />
+                <span className="font-[var(--font-display)] text-xs font-extrabold text-white">
+                  Daily Top Run · Rolling 24h Leaderboard
+                </span>
+              </div>
+
+              {dailyRunsError ? (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-rose-400/35 bg-rose-950/45 px-3.5 py-3 text-xs text-rose-200">
+                  <span>{dailyRunsError}</span>
+                  <button
+                    type="button"
+                    onClick={onRefreshDailyRuns}
+                    className="arcade-btn-sm arcade-btn-rose rounded-lg px-3 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Try Again
+                  </button>
+                </div>
+              ) : dailyRunsLoading && dailyRuns.length === 0 ? (
+                <div className="space-y-2">
+                  {[0, 1, 2].map((idx) => (
+                    <div
+                      key={idx}
+                      className="arcade-well flex items-center justify-between rounded-xl px-3 py-2.5"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="h-4 w-6 rounded bg-white/10" />
+                        <div className="h-8 w-8 rounded-lg bg-white/10" />
+                        <div className="space-y-1.5">
+                          <div className="h-3 w-28 rounded bg-white/10" />
+                          <div className="h-2.5 w-20 rounded bg-white/8" />
+                        </div>
+                      </div>
+                      <div className="h-4 w-16 rounded bg-white/10" />
+                    </div>
+                  ))}
+                </div>
+              ) : dailyRuns.length === 0 ? (
+                <div className="arcade-well rounded-xl px-4 py-3 text-xs text-slate-300">
+                  No runs posted in the last 24 hours yet.{' '}
+                  {account
+                    ? 'Complete a run to claim #1 on today’s board.'
+                    : 'Sign in with Google and complete a run to claim #1.'}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {dailyRuns.slice(0, 10).map((entry, idx) => {
+                    const rank = idx + 1;
+                    const isMe = account?.uid === entry.uid;
+                    const charCfg = getCharacterById(entry.characterId);
+                    const rankColor =
+                      rank === 1
+                        ? 'text-amber-300'
+                        : rank === 2
+                          ? 'text-slate-200'
+                          : rank === 3
+                            ? 'text-orange-300'
+                            : 'text-slate-400';
+
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`arcade-well flex items-center justify-between gap-3 rounded-xl px-3 py-2 ${
+                          isMe
+                            ? 'ring-1 ring-sky-400/60'
+                            : rank === 1
+                              ? 'ring-1 ring-amber-400/45'
+                              : ''
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                          <span
+                            className={`w-6 text-center font-[var(--font-mono)] text-xs font-extrabold tabular-nums shrink-0 ${rankColor}`}
+                          >
+                            #{rank}
+                          </span>
+
+                          <RunnerAvatar
+                            photoURL={entry.photoURL}
+                            displayName={entry.displayName}
+                            accentHex={charCfg.accentHex}
+                          />
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-extrabold text-white truncate">
+                                {entry.displayName}
+                              </span>
+                              {isMe && (
+                                <span className="text-[10px] font-extrabold text-sky-300 shrink-0">
+                                  · You
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                              <span className="font-bold" style={{ color: charCfg.accentHex }}>
+                                {charCfg.name}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="capitalize">{entry.difficulty}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatRelativeAge(entry.createdAtMs)}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right font-[var(--font-mono)] tabular-nums shrink-0">
+                          <div className="text-xs sm:text-sm font-extrabold text-white">
+                            {entry.score.toLocaleString()}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {entry.distance.toLocaleString()}m
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
       </div>
     </div>

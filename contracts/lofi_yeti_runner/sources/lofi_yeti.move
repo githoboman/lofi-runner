@@ -19,7 +19,7 @@ module lofi_yeti_runner::yeti_game {
         total_runs_verified: u64,
     }
 
-    /// Playable Lofi Mystic Yeti NFT minted on Sui
+    /// Playable Lofi Mystic Yeti NFT minted on Sui with Walrus decentralized metadata
     public struct YetiCharacterNFT has key, store {
         id: UID,
         character_id: String,
@@ -27,6 +27,7 @@ module lofi_yeti_runner::yeti_game {
         tier: String,
         home_world: String,
         perk_name: String,
+        walrus_metadata_blob_id: String,
         minted_by: address,
     }
 
@@ -43,6 +44,7 @@ module lofi_yeti_runner::yeti_game {
         character_id: String,
         name: String,
         tier: String,
+        walrus_metadata_blob_id: String,
     }
 
     /// Emitted when a runner submits a verified high-score proof
@@ -82,25 +84,28 @@ module lofi_yeti_runner::yeti_game {
         });
     }
 
-    /// Mints an unlocked Lofi Mystic Yeti as a transferable Sui NFT
+    /// Mints an unlocked Lofi Mystic Yeti as a transferable Sui NFT linked to its Walrus metadata blob
     public entry fun mint_yeti_nft(
         character_id: vector<u8>,
         name: vector<u8>,
         tier: vector<u8>,
         home_world: vector<u8>,
         perk_name: vector<u8>,
+        walrus_metadata_blob_id: vector<u8>,
         ctx: &mut TxContext,
     ) {
         let sender = tx_context::sender(ctx);
         let cid = string::utf8(character_id);
         let cname = string::utf8(name);
         let ctier = string::utf8(tier);
+        let wblob = string::utf8(walrus_metadata_blob_id);
 
         event::emit(YetiMinted {
             player: sender,
             character_id: cid,
             name: cname,
             tier: ctier,
+            walrus_metadata_blob_id: wblob,
         });
 
         let nft = YetiCharacterNFT {
@@ -110,6 +115,7 @@ module lofi_yeti_runner::yeti_game {
             tier: ctier,
             home_world: string::utf8(home_world),
             perk_name: string::utf8(perk_name),
+            walrus_metadata_blob_id: wblob,
             minted_by: sender,
         };
         transfer::public_transfer(nft, sender);

@@ -66,6 +66,9 @@ export interface OnChainReceipt {
   timestamp: number;
   mode: 'account' | 'wallet' | 'sandbox';
   suiIdentifier?: string;
+  walrusBlobId?: string;
+  objectId?: string;
+  executionKind?: 'move_contract' | 'sui_ptb_walrus';
 }
 
 export interface MintedYetiNft {
@@ -74,6 +77,24 @@ export interface MintedYetiNft {
   network: SuiNetworkId;
   mintedAt: number;
   digest: string;
+  walrusBlobId?: string;
+  executionKind?: 'move_contract' | 'sui_ptb_walrus';
+}
+
+export interface OnChainRunnerPassState {
+  objectId: string;
+  claimedLofiCoins: number;
+  bestScore: number;
+  bestDistanceM: number;
+  totalRunsVerified: number;
+}
+
+export interface OnChainYetiNftObject {
+  objectId: string;
+  characterId: string;
+  name: string;
+  tier: string;
+  walrusMetadataBlobId: string;
 }
 
 export interface DailyLeaderboardEntry {
@@ -89,12 +110,25 @@ export interface DailyLeaderboardEntry {
   createdAtMs: number;
 }
 
+export interface WalrusYetiPin {
+  characterId: CharacterId;
+  portraitBlobId: string;
+  portraitUrl: string;
+  metadataBlobId: string;
+  metadataUrl: string;
+  suiObjectId?: string;
+  epochs: number;
+  pinnedAt: number;
+  metadata?: Record<string, unknown>;
+}
+
 export interface BlockchainSaveState {
   suiIdentifier: string;
   network: SuiNetworkId;
   claimedCoins: number;
   onChainBestScore: number;
   mintedNfts: Partial<Record<CharacterId, MintedYetiNft>>;
+  walrusPins: Partial<Record<CharacterId, WalrusYetiPin>>;
   receipts: OnChainReceipt[];
 }
 

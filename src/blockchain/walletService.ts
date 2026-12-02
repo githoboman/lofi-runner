@@ -1,15 +1,44 @@
-import type { CharacterId, OnChainReceipt, SuiNetworkId } from '../game/types';
+import { SuiGraphQLClient } from '@mysten/sui/graphql';
+import { isValidSuiAddress, normalizeSuiAddress } from '@mysten/sui/utils';
+import type {
+  CharacterId,
+  OnChainRunnerPassState,
+  OnChainYetiNftObject,
+  SuiNetworkId,
+} from '../game/types';
 
 export interface SuiNetworkHealth {
   network: SuiNetworkId;
   checkpoint: string | null;
-  rpcUrl: string;
+  epoch: string | null;
+  referenceGasPrice: string | null;
+  graphqlUrl: string;
   reachable: boolean;
 }
 
-const RPC_URLS: Record<SuiNetworkId, string> = {
-  testnet: 'https://fullnode.testnet.sui.io:443',
-  mainnet: 'https://fullnode.mainnet.sui.io:443',
+export interface MovePackageStatus {
+  packageId: string;
+  network: SuiNetworkId;
+  verified: boolean;
+  modules: string[];
+  hasYetiGameModule: boolean;
+  error?: string;
+}
+
+export interface OnChainAccountSummary {
+  address: string;
+  network: SuiNetworkId;
+  suiBalanceMist: string;
+  suiBalanceFormatted: string;
+  runnerPass: OnChainRunnerPassState | null;
+  ownedYetiNfts: OnChainYetiNftObject[];
+  packageVerified: boolean;
+  activePackageId: string | null;
+}
+
+export const GRAPHQL_URLS: Record<SuiNetworkId, string> = {
+  testnet: 'https://graphql.testnet.sui.io/graphql',
+  mainnet: 'https://graphql.mainnet.sui.io/graphql',
 };
 
 const EXPLORER_TX_URLS: Record<SuiNetworkId, string> = {
@@ -22,33 +51,39 @@ const EXPLORER_ADDR_URLS: Record<SuiNetworkId, string> = {
   mainnet: 'https://suiscan.xyz/mainnet/account/',
 };
 
-// Configurable package ID once `contracts/lofi_yeti_runner/sources/lofi_yeti.move` is published
-export const LOFI_MOVE_PACKAGE_ID =
-  (import.meta.env.VITE_SUI_PACKAGE_ID as string | undefined) || '0x0 (Ready to publish)';
+const EXPLORER_OBJ_URLS: Record<SuiNetworkId, string> = {
+  testnet: 'https://suiscan.xyz/testnet/object/',
+  mainnet: 'https://suiscan.xyz/mainnet/object/',
+};
 
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+const CUSTOM_PKG_STORAGE_PREFIX = 'lofi_yeti_move_pkg_v1_';
+
+const ENV_MOVE_PACKAGE_ID = ((import.meta.env.VITE_SUI_PACKAGE_ID as string | undefined) || '').trim();
+
+const clientCache: Partial<Record<SuiNetworkId, SuiGraphQLClient>> = {};
+
+export function getSuiGraphQLClient(network: SuiNetworkId): SuiGraphQLClient {
+  let existing = clientCache[network];
+  if (!existing) {
+    existing = new SuiGraphQLClient({
+      url: GRAPHQL_URLS[network],
+      network,
+    });
+    clientCache[network] = existing;
+  }
+  return existing;
 }
 
-async function sha256Hex(input: string): Promise<string> {
-  const data = new TextEncoder().encode(input);
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const hash = await crypto.subtle.digest('SHA-256', data);
-    return bytesToHex(new Uint8Array(hash));
-  }
-  let h1 = 0x811c9dc5;
-  for (let i = 0; i < data.length; i++) {
-    h1 ^= data[i];
-    h1 = Math.imul(h1, 0x01000193);
-  }
-  return (h1 >>> 0).toString(16).padStart(8, '0').repeat(8);
+export function getSuiChainId(network: SuiNetworkId): `sui:${SuiNetworkId}` {
+  return `sui:${network}`;
 }
 
-/**
- * Normalizes a user-provided Sui address (`0x...`) or SuiNS name (`name.sui` / `@name`).
- */
+export function isSuiAddress(value: string): boolean {
+  const clean = value.trim();
+  if (!clean.startsWith('0x')) return false;
+  return isValidSuiAddress(clean);
+}
+
 export function normalizeSuiIdentifier(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -56,13 +91,13 @@ export function normalizeSuiIdentifier(raw: string): string {
     return `${trimmed.slice(1).toLowerCase()}.sui`;
   }
   if (/^0x[0-9a-f]+$/i.test(trimmed)) {
-    return trimmed.toLowerCase();
+    try {
+      return normalizeSuiAddress(trimmed);
+    } catch {
+      return trimmed.toLowerCase();
+    }
   }
   return trimmed.toLowerCase();
-}
-
-export function isSuiAddress(value: string): boolean {
-  return /^0x[0-9a-f]{64}$/i.test(value.trim());
 }
 
 export function isSuiNsName(value: string): boolean {
@@ -70,9 +105,6 @@ export function isSuiNsName(value: string): boolean {
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sui$/.test(v);
 }
 
-/**
- * Accepts either a full 32-byte Sui address (`0x` + 64 hex chars) or a `.sui` SuiNS name (e.g. `lofi.sui`).
- */
 export function isValidSuiIdentifier(raw: string): boolean {
   const norm = normalizeSuiIdentifier(raw);
   return isSuiAddress(norm) || isSuiNsName(norm);
@@ -90,81 +122,148 @@ export function formatMistToSui(mistStr: string): string {
   try {
     const mist = BigInt(mistStr || '0');
     const whole = mist / 1_000_000_000n;
-    const frac = (mist % 1_000_000_000n).toString().padStart(9, '0').slice(0, 3);
+    const frac = (mist % 1_000_000_000n).toString().padStart(9, '0').slice(0, 4);
     return `${whole.toString()}.${frac} SUI`;
   } catch {
-    return '0.000 SUI';
+    return '0.0000 SUI';
   }
 }
 
 export function getExplorerTxUrl(network: SuiNetworkId, digest: string): string {
-  return `${EXPLORER_TX_URLS[network]}${digest}`;
+  return `${EXPLORER_TX_URLS[network]}${encodeURIComponent(digest)}`;
 }
 
 export function getExplorerAddressUrl(network: SuiNetworkId, address: string): string {
-  return `${EXPLORER_ADDR_URLS[network]}${address}`;
+  return `${EXPLORER_ADDR_URLS[network]}${encodeURIComponent(address)}`;
 }
 
-async function suiRpcCall<T>(
-  network: SuiNetworkId,
-  method: string,
-  params: unknown[],
-): Promise<T> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 5000);
+export function getExplorerObjectUrl(network: SuiNetworkId, objectId: string): string {
+  return `${EXPLORER_OBJ_URLS[network]}${encodeURIComponent(objectId)}`;
+}
+
+export function getTestnetFaucetUrl(address?: string): string {
+  if (address && isSuiAddress(address)) {
+    return `https://faucet.sui.io/?address=${encodeURIComponent(address)}`;
+  }
+  return 'https://faucet.sui.io/';
+}
+
+export function getConfiguredMovePackageId(network: SuiNetworkId): string | null {
   try {
-    const res = await fetch(RPC_URLS[network], {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`Sui RPC HTTP ${res.status}`);
-    const json = (await res.json()) as { result?: T; error?: { message: string } };
-    if (json.error) throw new Error(json.error.message);
-    if (json.result === undefined) throw new Error('Empty Sui RPC response');
-    return json.result;
-  } finally {
-    window.clearTimeout(timeout);
+    const saved = window.localStorage.getItem(`${CUSTOM_PKG_STORAGE_PREFIX}${network}`)?.trim();
+    if (saved && isSuiAddress(saved) && !/^0x0+$/.test(saved)) {
+      return normalizeSuiAddress(saved);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  if (ENV_MOVE_PACKAGE_ID && isSuiAddress(ENV_MOVE_PACKAGE_ID) && !/^0x0+$/.test(ENV_MOVE_PACKAGE_ID)) {
+    return normalizeSuiAddress(ENV_MOVE_PACKAGE_ID);
+  }
+  return null;
+}
+
+export function setConfiguredMovePackageId(network: SuiNetworkId, packageId: string | null): void {
+  try {
+    const key = `${CUSTOM_PKG_STORAGE_PREFIX}${network}`;
+    if (!packageId || !packageId.trim()) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    window.localStorage.setItem(key, normalizeSuiAddress(packageId.trim()));
+  } catch {
+    // ignore storage errors
   }
 }
 
+export function getMoveCallSnippet(packageId?: string | null, characterId?: CharacterId): string {
+  const pkg = packageId ? formatSuiIdentifier(packageId) : 'lofi_yeti_runner';
+  if (characterId) {
+    return `${pkg}::yeti_game::mint_yeti_nft(b"${characterId}", ..., walrus_blob_id, ctx)`;
+  }
+  return `${pkg}::yeti_game::claim_run_rewards(pass, amount, ctx)`;
+}
+
 /**
- * Fetches live Sui Testnet/Mainnet checkpoint sequence number directly from the public Sui fullnode.
+ * Fetches live Sui Testnet/Mainnet checkpoint, epoch, and reference gas price via Sui GraphQL.
  */
 export async function fetchSuiNetworkHealth(network: SuiNetworkId): Promise<SuiNetworkHealth> {
-  const rpcUrl = RPC_URLS[network];
+  const graphqlUrl = GRAPHQL_URLS[network];
+  const client = getSuiGraphQLClient(network);
   try {
-    const checkpoint = await suiRpcCall<string>(
+    const res = await client.query<{
+      checkpoint?: { sequenceNumber?: number | string } | null;
+      epoch?: { epochId?: number | string; referenceGasPrice?: string } | null;
+    }>({
+      query: `{
+        checkpoint { sequenceNumber }
+        epoch { epochId referenceGasPrice }
+      }`,
+    });
+
+    const seq = res.data?.checkpoint?.sequenceNumber;
+    const epochId = res.data?.epoch?.epochId;
+    const gasPrice = res.data?.epoch?.referenceGasPrice;
+
+    if (seq !== undefined && seq !== null) {
+      return {
+        network,
+        checkpoint: String(seq),
+        epoch: epochId !== undefined && epochId !== null ? String(epochId) : null,
+        referenceGasPrice: gasPrice ?? null,
+        graphqlUrl,
+        reachable: true,
+      };
+    }
+    return {
       network,
-      'sui_getLatestCheckpointSequenceNumber',
-      [],
-    );
-    return { network, checkpoint, rpcUrl, reachable: true };
+      checkpoint: null,
+      epoch: null,
+      referenceGasPrice: null,
+      graphqlUrl,
+      reachable: false,
+    };
   } catch {
-    return { network, checkpoint: null, rpcUrl, reachable: false };
+    return {
+      network,
+      checkpoint: null,
+      epoch: null,
+      referenceGasPrice: null,
+      graphqlUrl,
+      reachable: false,
+    };
   }
 }
 
 /**
- * Resolves a `.sui` SuiNS name to its 0x Sui address via public Sui fullnode JSON-RPC (if registered).
+ * Resolves a `.sui` SuiNS name to its 0x Sui address via live Sui GraphQL `nameRecord`.
  */
 export async function resolveSuiNsAddress(
   network: SuiNetworkId,
   suiName: string,
 ): Promise<string | null> {
+  const client = getSuiGraphQLClient(network);
   try {
-    const resolved = await suiRpcCall<string | null>(network, 'suix_resolveNameServiceAddress', [
-      suiName.toLowerCase(),
-    ]);
-    return typeof resolved === 'string' && isSuiAddress(resolved) ? resolved : null;
+    const res = await client.query<{
+      nameRecord?: { target?: { address?: string | null } | null } | null;
+    }>({
+      query: `query ResolveName($name: String!) {
+        nameRecord(name: $name) {
+          target { address }
+        }
+      }`,
+      variables: { name: suiName.trim().toLowerCase() },
+    });
+    const addr = res.data?.nameRecord?.target?.address;
+    return addr && isSuiAddress(addr) ? normalizeSuiAddress(addr) : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Queries real on-chain SUI balance (in MIST) for a Sui address or resolved `.sui` name.
+ * Queries real on-chain SUI balance (in MIST) via Sui GraphQL.
  */
 export async function fetchSuiBalanceMist(
   network: SuiNetworkId,
@@ -177,65 +276,171 @@ export async function fetchSuiBalanceMist(
   }
   if (!targetAddress) return '0';
 
+  const client = getSuiGraphQLClient(network);
   try {
-    const result = await suiRpcCall<{ totalBalance?: string }>(network, 'suix_getBalance', [
-      targetAddress,
-      '0x2::sui::SUI',
-    ]);
-    return result.totalBalance ?? '0';
+    const { balance } = await client.getBalance({
+      owner: targetAddress,
+      coinType: '0x2::sui::SUI',
+    });
+    return balance.balance ?? '0';
   } catch {
     return '0';
   }
 }
 
 /**
- * Generates a verifiable SHA-256 receipt tied to the player's Google account and optional Sui address / `.sui` name.
+ * Verifies live on Sui GraphQL whether a published Move package exists on the target network
+ * and exposes the `yeti_game` module.
  */
-export async function createAccountOnChainReceipt(params: {
-  accountUid: string;
-  suiIdentifier: string;
-  network: SuiNetworkId;
-  kind: OnChainReceipt['kind'];
-  summary: string;
-  payload: Record<string, unknown>;
-}): Promise<{ receipt: OnChainReceipt; objectId?: string }> {
-  const timestamp = Date.now();
-  const normalizedTarget = normalizeSuiIdentifier(params.suiIdentifier);
-  const messageText = JSON.stringify({
-    app: 'Lofi Yeti Runner',
-    module: 'lofi_yeti_runner::yeti_game',
-    network: params.network,
-    action: params.kind,
-    accountUid: params.accountUid,
-    recipient: normalizedTarget,
-    timestamp,
-    ...params.payload,
-  });
+export async function verifyMovePackageOnChain(
+  network: SuiNetworkId,
+  rawPackageId: string,
+): Promise<MovePackageStatus> {
+  const trimmed = rawPackageId.trim();
+  if (!isSuiAddress(trimmed) || /^0x0+$/.test(trimmed)) {
+    return {
+      packageId: trimmed,
+      network,
+      verified: false,
+      modules: [],
+      hasYetiGameModule: false,
+      error: 'Enter a valid published Sui package address (0x...).',
+    };
+  }
 
-  const hashHex = await sha256Hex(messageText);
-  const digest = hashHex.slice(0, 44);
-  const objectId =
-    params.kind === 'mint_yeti'
-      ? `0x${await sha256Hex(`nft:${normalizedTarget}:${String(params.payload.characterId)}:${timestamp}`)}`
-      : undefined;
+  const normalized = normalizeSuiAddress(trimmed);
+  const client = getSuiGraphQLClient(network);
+  try {
+    const res = await client.query<{
+      package?: {
+        address?: string;
+        modules?: { nodes?: Array<{ name?: string }> };
+      } | null;
+    }>({
+      query: `query VerifyPkg($addr: SuiAddress!) {
+        package(address: $addr) {
+          address
+          modules {
+            nodes {
+              name
+            }
+          }
+        }
+      }`,
+      variables: { addr: normalized },
+    });
 
-  const receipt: OnChainReceipt = {
-    id: `${params.kind}_${timestamp}`,
-    kind: params.kind,
-    summary: params.summary,
-    digest,
-    network: params.network,
-    timestamp,
-    mode: 'account',
-    suiIdentifier: normalizedTarget,
-  };
+    const pkg = res.data?.package;
+    if (!pkg) {
+      return {
+        packageId: normalized,
+        network,
+        verified: false,
+        modules: [],
+        hasYetiGameModule: false,
+        error: `Package not found on Sui ${network}. Make sure you published it to ${network}.`,
+      };
+    }
 
-  return { receipt, objectId };
+    const modules = (pkg.modules?.nodes ?? [])
+      .map((n) => n.name)
+      .filter((n): n is string => typeof n === 'string');
+    const hasYetiGameModule = modules.includes('yeti_game');
+
+    return {
+      packageId: normalized,
+      network,
+      verified: hasYetiGameModule,
+      modules,
+      hasYetiGameModule,
+      error: hasYetiGameModule
+        ? undefined
+        : `Package exists on Sui ${network}, but does not contain module 'yeti_game' (found: ${modules.join(', ') || 'none'}).`,
+    };
+  } catch (err) {
+    return {
+      packageId: normalized,
+      network,
+      verified: false,
+      modules: [],
+      hasYetiGameModule: false,
+      error: err instanceof Error ? err.message : 'Unable to query package on Sui GraphQL.',
+    };
+  }
 }
 
-export function getMoveCallSnippet(characterId?: CharacterId): string {
-  if (characterId) {
-    return `lofi_yeti_runner::yeti_game::mint_yeti_nft(registry, b"${characterId}", ctx)`;
+/**
+ * Fetches live on-chain account summary for a connected Sui wallet address:
+ * real SUI balance, owned YetiRunnerPass, and owned YetiCharacterNFT objects.
+ */
+export async function fetchOnChainAccountSummary(
+  network: SuiNetworkId,
+  ownerAddress: string,
+  verifiedPackageId: string | null,
+): Promise<OnChainAccountSummary> {
+  const address = normalizeSuiAddress(ownerAddress);
+  const client = getSuiGraphQLClient(network);
+  const suiBalanceMist = await fetchSuiBalanceMist(network, address);
+
+  let runnerPass: OnChainRunnerPassState | null = null;
+  const ownedYetiNfts: OnChainYetiNftObject[] = [];
+
+  if (verifiedPackageId && isSuiAddress(verifiedPackageId)) {
+    const pkg = normalizeSuiAddress(verifiedPackageId);
+    const passType = `${pkg}::yeti_game::YetiRunnerPass`;
+    const nftType = `${pkg}::yeti_game::YetiCharacterNFT`;
+
+    try {
+      const [passRes, nftRes] = await Promise.all([
+        client.listOwnedObjects({
+          owner: address,
+          type: passType,
+          limit: 5,
+          include: { json: true },
+        }),
+        client.listOwnedObjects({
+          owner: address,
+          type: nftType,
+          limit: 20,
+          include: { json: true },
+        }),
+      ]);
+
+      const firstPass = passRes.objects[0];
+      if (firstPass) {
+        const fields = (firstPass.json ?? {}) as Record<string, unknown>;
+        runnerPass = {
+          objectId: firstPass.objectId,
+          claimedLofiCoins: Number(fields.claimed_lofi_coins ?? 0) || 0,
+          bestScore: Number(fields.best_score ?? 0) || 0,
+          bestDistanceM: Number(fields.best_distance_m ?? 0) || 0,
+          totalRunsVerified: Number(fields.total_runs_verified ?? 0) || 0,
+        };
+      }
+
+      for (const obj of nftRes.objects) {
+        const fields = (obj.json ?? {}) as Record<string, unknown>;
+        ownedYetiNfts.push({
+          objectId: obj.objectId,
+          characterId: String(fields.character_id ?? ''),
+          name: String(fields.name ?? 'Lofi Yeti'),
+          tier: String(fields.tier ?? ''),
+          walrusMetadataBlobId: String(fields.walrus_metadata_blob_id ?? ''),
+        });
+      }
+    } catch {
+      // Keep balance intact if object indexing is temporarily busy
+    }
   }
-  return `lofi_yeti_runner::yeti_game::claim_run_rewards(pass, treasury, amount, ctx)`;
+
+  return {
+    address,
+    network,
+    suiBalanceMist,
+    suiBalanceFormatted: formatMistToSui(suiBalanceMist),
+    runnerPass,
+    ownedYetiNfts,
+    packageVerified: Boolean(verifiedPackageId),
+    activePackageId: verifiedPackageId,
+  };
 }

@@ -9,6 +9,7 @@ import type {
   SaveData,
   SuiNetworkId,
   UpgradeId,
+  WalrusYetiPin,
 } from './types';
 
 const STORAGE_KEY = 'lofi_yeti_runner_save_v3';
@@ -45,6 +46,7 @@ export const DEFAULT_SAVE: SaveData = {
     claimedCoins: 0,
     onChainBestScore: 0,
     mintedNfts: {},
+    walrusPins: {},
     receipts: [],
   },
   settings: {
@@ -172,6 +174,20 @@ export function loadSaveData(): SaveData {
       }
     }
 
+    const walrusPins: Partial<Record<CharacterId, WalrusYetiPin>> = {};
+    if (parsed.blockchain?.walrusPins && typeof parsed.blockchain.walrusPins === 'object') {
+      for (const [k, v] of Object.entries(parsed.blockchain.walrusPins)) {
+        if (
+          isValidCharacter(k) &&
+          v &&
+          typeof v.portraitBlobId === 'string' &&
+          typeof v.metadataBlobId === 'string'
+        ) {
+          walrusPins[k] = v;
+        }
+      }
+    }
+
     const receipts: OnChainReceipt[] = Array.isArray(parsed.blockchain?.receipts)
       ? parsed.blockchain.receipts
           .filter((r): r is OnChainReceipt => Boolean(r && typeof r.digest === 'string'))
@@ -195,6 +211,7 @@ export function loadSaveData(): SaveData {
           ? Math.max(0, Math.floor(parsed.blockchain.onChainBestScore))
           : 0,
       mintedNfts,
+      walrusPins,
       receipts,
     };
 
