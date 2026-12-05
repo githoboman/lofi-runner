@@ -53,7 +53,6 @@ export interface ReplayFrame {
   flySwoopProgress: number;
   swordActive: boolean;
   starActive: boolean;
-  shieldActive: boolean;
   isChasing: boolean;
   isPlayerSliding: boolean;
   isPlayerFlying: boolean;

@@ -368,6 +368,46 @@ export class MusicBeatEngine {
     return 60 / (baseBpm * tempoMult) / 4;
   }
 
+  /**
+   * Returns current rhythmic quarter-note beat phase (0..1) and whether an input lands
+   * inside the Beat-Sync timing window (±115ms around each beat drop).
+   */
+  public getBeatTelemetry(elapsedFallback: number): {
+    phase: number;
+    onBeat: boolean;
+    beatIndex: number;
+  } {
+    const baseBpm = BEAT_BPM[this.activeBeat];
+    const tempoMult = this.mood === 'playing' ? 1.0 + this.speedRatio * 0.055 : 1.0;
+    const beatDur = 60 / (baseBpm * tempoMult);
+
+    const ctx = getSharedAudioContext();
+    if (this.enabled && ctx && ctx.state === 'running' && this.nextStepTime > 0) {
+      const stepDur = beatDur / 4;
+      const stepsPerBeat = 4;
+      const currentBeatStep = Math.floor(this.stepIndex / stepsPerBeat);
+      const fracSteps = this.stepIndex % stepsPerBeat;
+      const timeIntoBeat =
+        fracSteps * stepDur - Math.max(-stepDur, Math.min(stepDur, this.nextStepTime - ctx.currentTime));
+      const phase = ((timeIntoBeat / beatDur) % 1 + 1) % 1;
+      const distFromBeat = Math.min(phase, 1 - phase) * beatDur;
+      return {
+        phase,
+        onBeat: distFromBeat <= 0.12,
+        beatIndex: currentBeatStep,
+      };
+    }
+
+    const raw = (elapsedFallback / beatDur) % 1;
+    const phase = (raw + 1) % 1;
+    const distFromBeat = Math.min(phase, 1 - phase) * beatDur;
+    return {
+      phase,
+      onBeat: distFromBeat <= 0.115,
+      beatIndex: Math.floor(elapsedFallback / beatDur),
+    };
+  }
+
   private schedulerTick = (): void => {
     if (this.disposed || !this.enabled || document.hidden) return;
     const ctx = getSharedAudioContext();

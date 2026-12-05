@@ -2,6 +2,7 @@ import { SuiGraphQLClient } from '@mysten/sui/graphql';
 import { isValidSuiAddress, normalizeSuiAddress } from '@mysten/sui/utils';
 import type {
   CharacterId,
+  OnChainLeaderboardEntry,
   OnChainRunnerPassState,
   OnChainYetiNftObject,
   SuiNetworkId,
@@ -127,6 +128,15 @@ export function formatMistToSui(mistStr: string): string {
   } catch {
     return '0.0000 SUI';
   }
+}
+
+export function parseSuiAmountToMist(rawSui: string): bigint | null {
+  const cleaned = rawSui.trim();
+  if (!/^\d+(?:\.\d{1,9})?$/.test(cleaned)) return null;
+  const [wholePart, fracPart = ''] = cleaned.split('.');
+  const paddedFrac = fracPart.padEnd(9, '0');
+  const mist = BigInt(wholePart) * 1_000_000_000n + BigInt(paddedFrac);
+  return mist > 0n ? mist : null;
 }
 
 export function getExplorerTxUrl(network: SuiNetworkId, digest: string): string {
@@ -443,4 +453,59 @@ export async function fetchOnChainAccountSummary(
     packageVerified: Boolean(verifiedPackageId),
     activePackageId: verifiedPackageId,
   };
+}
+
+/**
+ * Fetches live on-chain HighScoreSubmitted events for a linked lofi_yeti_runner Move package
+ * and ranks each player's highest verified score descending.
+ */
+export async function fetchOnChainLeaderboardEntries(
+  network: SuiNetworkId,
+  verifiedPackageId: string | null,
+): Promise<OnChainLeaderboardEntry[]> {
+  if (!verifiedPackageId || !isSuiAddress(verifiedPackageId)) return [];
+  const pkg = normalizeSuiAddress(verifiedPackageId);
+  const client = getSuiGraphQLClient(network);
+
+  try {
+    const res = await client.listEvents({
+      filter: {
+        eventType: `${pkg}::yeti_game::HighScoreSubmitted`,
+      },
+      limit: 50,
+    });
+
+    const bestByPlayer = new Map<string, OnChainLeaderboardEntry>();
+    for (const ev of res.events) {
+      const json = (ev.json ?? {}) as Record<string, unknown>;
+      const rawPlayer = typeof json.player === 'string' ? json.player : ev.sender;
+      if (!rawPlayer || !isSuiAddress(rawPlayer)) continue;
+      const player = normalizeSuiAddress(rawPlayer);
+      const score = Number(json.score ?? 0) || 0;
+      const distanceM = Number(json.distance_m ?? 0) || 0;
+      const characterId = String(json.character_id ?? 'og_lofi');
+      if (score <= 0) continue;
+
+      const existing = bestByPlayer.get(player);
+      if (
+        !existing ||
+        score > existing.score ||
+        (score === existing.score && distanceM > existing.distanceM)
+      ) {
+        bestByPlayer.set(player, {
+          player,
+          characterId,
+          score,
+          distanceM,
+          txDigest: ev.transactionDigest,
+        });
+      }
+    }
+
+    return Array.from(bestByPlayer.values())
+      .sort((a, b) => (b.score !== a.score ? b.score - a.score : b.distanceM - a.distanceM))
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
 }

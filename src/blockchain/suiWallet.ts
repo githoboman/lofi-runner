@@ -1,5 +1,7 @@
 import { Transaction } from '@mysten/sui/transactions';
 import { fromBase64, normalizeSuiAddress } from '@mysten/sui/utils';
+import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
+import { FaucetRateLimitError, getFaucetHost, requestSuiFromFaucetV2 } from '@mysten/sui/faucet';
 import {
   getWallets,
   signAndExecuteTransaction,
@@ -8,7 +10,131 @@ import {
   type WalletAccount,
 } from '@mysten/wallet-standard';
 import type { CharacterConfig, SuiNetworkId } from '../game/types';
-import { getSuiChainId, getSuiGraphQLClient } from './walletService';
+import {
+  getSuiChainId,
+  getSuiGraphQLClient,
+  isSuiAddress,
+  isSuiNsName,
+  normalizeSuiIdentifier,
+  resolveSuiNsAddress,
+} from './walletService';
+
+const DEPLOYER_WALLET_STORAGE_KEY = 'lofi_yeti_deployer_wallet_v1';
+
+export interface GeneratedTestnetWallet {
+  address: string;
+  secretKey: string;
+}
+
+export function generateSuiTestnetWallet(): GeneratedTestnetWallet {
+  const keypair = Ed25519Keypair.generate();
+  const address = normalizeSuiAddress(keypair.getPublicKey().toSuiAddress());
+  const secretKey = keypair.getSecretKey();
+  return { address, secretKey };
+}
+
+export function getSavedTestnetDeployerWallet(): GeneratedTestnetWallet | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DEPLOYER_WALLET_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GeneratedTestnetWallet>;
+    if (typeof parsed.address === 'string' && typeof parsed.secretKey === 'string' && parsed.address && parsed.secretKey) {
+      return {
+        address: normalizeSuiAddress(parsed.address),
+        secretKey: parsed.secretKey,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveTestnetDeployerWallet(wallet: GeneratedTestnetWallet): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DEPLOYER_WALLET_STORAGE_KEY, JSON.stringify(wallet));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getOrCreateTestnetDeployerWallet(): GeneratedTestnetWallet {
+  const existing = getSavedTestnetDeployerWallet();
+  if (existing) return existing;
+  const fresh = generateSuiTestnetWallet();
+  saveTestnetDeployerWallet(fresh);
+  return fresh;
+}
+
+export function regenerateTestnetDeployerWallet(): GeneratedTestnetWallet {
+  const fresh = generateSuiTestnetWallet();
+  saveTestnetDeployerWallet(fresh);
+  return fresh;
+}
+
+export function importTestnetDeployerSecretKey(rawSecretKey: string): GeneratedTestnetWallet {
+  const cleaned = rawSecretKey.trim();
+  if (!cleaned) {
+    throw new Error('Paste a valid Sui Ed25519 secret key (starts with suiprivkey).');
+  }
+  let keypair: Ed25519Keypair;
+  try {
+    keypair = Ed25519Keypair.fromSecretKey(cleaned);
+  } catch {
+    throw new Error('Invalid Sui secret key. Make sure it is an Ed25519 suiprivkey1... string.');
+  }
+  const wallet: GeneratedTestnetWallet = {
+    address: normalizeSuiAddress(keypair.getPublicKey().toSuiAddress()),
+    secretKey: keypair.getSecretKey(),
+  };
+  saveTestnetDeployerWallet(wallet);
+  return wallet;
+}
+
+export interface TestnetFaucetResult {
+  ok: boolean;
+  txDigest?: string;
+  totalMist?: number;
+  error?: string;
+}
+
+export async function requestTestnetFaucetSui(address: string): Promise<TestnetFaucetResult> {
+  try {
+    const res = await requestSuiFromFaucetV2({
+      host: getFaucetHost('testnet'),
+      recipient: normalizeSuiAddress(address),
+    });
+
+    if (res.status !== 'Success') {
+      const failureMsg =
+        typeof res.status === 'object' && res.status?.Failure?.internal
+          ? res.status.Failure.internal
+          : 'Faucet request did not succeed.';
+      return { ok: false, error: failureMsg };
+    }
+
+    const coins = res.coins_sent ?? [];
+    const totalMist = coins.reduce((acc, c) => acc + (c.amount || 0), 0);
+    const txDigest = coins[0]?.transferTxDigest;
+    return { ok: true, txDigest, totalMist };
+  } catch (err) {
+    if (err instanceof FaucetRateLimitError) {
+      return {
+        ok: false,
+        error: 'Sui Testnet faucet rate limit reached. Try the web faucet link or wait a moment.',
+      };
+    }
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach Sui Testnet faucet right now. Use the web faucet link.',
+    };
+  }
+}
 
 export interface DetectedSuiWallet {
   id: string;
@@ -21,9 +147,25 @@ export interface ConnectedSuiWallet {
   walletId: string;
   walletName: string;
   walletIcon: string;
-  wallet: Wallet;
-  account: WalletAccount;
+  wallet?: Wallet;
+  account?: WalletAccount;
   address: string;
+  isInApp?: boolean;
+  secretKey?: string;
+}
+
+export function connectInAppTestnetWallet(
+  walletOverride?: GeneratedTestnetWallet,
+): ConnectedSuiWallet {
+  const wallet = walletOverride ?? getOrCreateTestnetDeployerWallet();
+  return {
+    walletId: 'lofi-inapp-testnet',
+    walletName: 'In-App Sui Testnet Wallet',
+    walletIcon: '',
+    address: normalizeSuiAddress(wallet.address),
+    isInApp: true,
+    secretKey: wallet.secretKey,
+  };
 }
 
 export interface ExecutedSuiTxResult {
@@ -115,7 +257,7 @@ export async function connectSuiWallet(
 }
 
 export async function disconnectSuiWallet(connected: ConnectedSuiWallet | null): Promise<void> {
-  if (!connected) return;
+  if (!connected || connected.isInApp || !connected.wallet) return;
   try {
     const disconnectFeature = (
       connected.wallet.features as Record<string, { disconnect?: () => Promise<void> }>
@@ -128,7 +270,7 @@ export async function disconnectSuiWallet(connected: ConnectedSuiWallet | null):
 
 /**
  * Signs and executes a real Sui Programmable Transaction Block via Wallet Standard
- * and confirms on-chain finality via live Sui GraphQL. Zero mock fallback.
+ * or the built-in Ed25519 In-App Testnet Wallet and confirms finality via Sui GraphQL.
  */
 async function signAndExecuteRealSuiTx(params: {
   connected: ConnectedSuiWallet;
@@ -142,6 +284,66 @@ async function signAndExecuteRealSuiTx(params: {
 
   tx.setSender(connected.address);
 
+  // Direct Ed25519 signing path for the built-in In-App Sui Testnet Wallet
+  if (connected.isInApp && connected.secretKey) {
+    if (network !== 'testnet') {
+      throw new Error(
+        'The In-App Testnet Wallet only signs on Sui Testnet. Switch to Sui Testnet or connect Slush/Suiet for Mainnet.',
+      );
+    }
+
+    const keypair = Ed25519Keypair.fromSecretKey(connected.secretKey);
+    let signed: { bytes: string; signature: string };
+    try {
+      signed = await tx.sign({ client, signer: keypair });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (/gas|coin|balance|insufficient|no valid gas/i.test(rawMsg)) {
+        throw new Error(
+          'Your In-App Testnet wallet needs Testnet SUI for gas. Click "1-Click Faucet SUI" or send Testnet SUI to its address, then retry.',
+        );
+      }
+      throw new Error(`Unable to build & sign Sui transaction: ${rawMsg}`);
+    }
+
+    const exec = await client.executeTransaction({
+      transaction: fromBase64(signed.bytes),
+      signatures: [signed.signature],
+      include: {
+        effects: true,
+        objectTypes: true,
+      },
+    });
+
+    if (exec.$kind === 'FailedTransaction') {
+      const reason = exec.FailedTransaction.status.error || 'Transaction failed on-chain.';
+      throw new Error(`Sui transaction failed: ${reason}`);
+    }
+
+    const digest = exec.Transaction.digest;
+    const createdObjectTypes = exec.Transaction.objectTypes ?? {};
+    const createdObjectIds = (exec.Transaction.effects?.changedObjects ?? [])
+      .filter((obj) => obj.idOperation === 'Created')
+      .map((obj) => obj.objectId);
+
+    try {
+      await client.waitForTransaction({ digest, timeout: 15_000 });
+    } catch {
+      // Digest already returned by executeTransaction
+    }
+
+    return {
+      digest,
+      createdObjectIds,
+      createdObjectTypes,
+      executionKind,
+    };
+  }
+
+  if (!connected.wallet || !connected.account) {
+    throw new Error('Wallet connection is incomplete. Reconnect your Sui wallet and retry.');
+  }
+
   // Pre-resolve transaction JSON using our live SuiGraphQLClient so even wallets with
   // legacy fullnode endpoints can sign cleanly without failing JSON-RPC gas selection.
   let resolvedJson: string;
@@ -152,7 +354,7 @@ async function signAndExecuteRealSuiTx(params: {
     if (/gas|coin|balance|insufficient|no valid gas/i.test(rawMsg)) {
       throw new Error(
         network === 'testnet'
-          ? 'Your wallet needs Testnet SUI for gas. Click "Get Testnet SUI" to claim free test gas, then retry.'
+          ? 'Your wallet needs Testnet SUI for gas. Click "1-Click Faucet SUI" or "Get Testnet SUI" to claim free test gas, then retry.'
           : 'Insufficient SUI balance to pay network gas fees on Sui Mainnet.',
       );
     }
@@ -415,4 +617,59 @@ export async function executeMintYetiNftTx(params: {
     null;
 
   return { ...res, nftObjectId };
+}
+
+export async function resolveRecipientSuiAddress(
+  network: SuiNetworkId,
+  rawRecipient: string,
+): Promise<string> {
+  const norm = normalizeSuiIdentifier(rawRecipient);
+  if (isSuiAddress(norm)) {
+    return normalizeSuiAddress(norm);
+  }
+  if (isSuiNsName(norm)) {
+    const resolved = await resolveSuiNsAddress(network, norm);
+    if (!resolved) {
+      throw new Error(`Could not resolve SuiNS name "${norm}" on Sui ${network}.`);
+    }
+    return resolved;
+  }
+  throw new Error('Enter a valid 0x... Sui address or .sui SuiNS name.');
+}
+
+/**
+ * Executes a real SUI reward transfer from the connected campaign/treasury wallet
+ * to a leaderboard or milestone winner, anchoring the Walrus campaign proof memo on-chain.
+ */
+export async function executeSendSuiRewardTx(params: {
+  connected: ConnectedSuiWallet;
+  network: SuiNetworkId;
+  recipientAddress: string;
+  amountMist: bigint;
+  walrusBlobId: string;
+  note?: string;
+}): Promise<ExecutedSuiTxResult> {
+  if (params.amountMist <= 0n) {
+    throw new Error('Reward amount must be greater than zero.');
+  }
+
+  const resolvedRecipient = normalizeSuiAddress(params.recipientAddress);
+  const tx = new Transaction();
+  const safeNote = (params.note || 'campaign_reward').replace(/\|/g, '/').slice(0, 64);
+  const memo = `lofi_yeti:v1|campaign_payout|to:${resolvedRecipient}|mist:${params.amountMist.toString()}|note:${safeNote}|walrus:${params.walrusBlobId}`;
+
+  tx.moveCall({
+    target: '0x1::string::utf8',
+    arguments: [tx.pure.vector('u8', encodeUtf8Bytes(memo))],
+  });
+
+  const [rewardCoin] = tx.splitCoins(tx.gas, [params.amountMist]);
+  tx.transferObjects([rewardCoin], resolvedRecipient);
+
+  return signAndExecuteRealSuiTx({
+    connected: params.connected,
+    network: params.network,
+    tx,
+    executionKind: 'sui_ptb_walrus',
+  });
 }

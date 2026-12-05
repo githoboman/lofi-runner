@@ -17,12 +17,15 @@ import {
   getFirestore,
   initializeFirestore,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  writeBatch,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { CHARACTERS, STORE_BOOSTERS, STORE_UPGRADES } from './game/config';
@@ -231,6 +234,10 @@ function sanitizeBoosters(boosters: Record<BoosterId, number>): Record<BoosterId
   return clean;
 }
 
+function toNonNegInt(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+}
+
 function buildMutableProfilePayload(user: User, save: SaveData) {
   const acct = toGoogleAccountProfile(user);
   const validCharIds = new Set(CHARACTERS.map((c) => c.id));
@@ -258,17 +265,17 @@ function buildMutableProfilePayload(user: User, save: SaveData) {
     photoURL: acct.photoURL,
     suiIdentifier: (save.blockchain.suiIdentifier || '').trim().slice(0, 100),
     network: (save.blockchain.network === 'mainnet' ? 'mainnet' : 'testnet') as SuiNetworkId,
-    lifetimeCoins: Math.max(0, Math.floor(save.lifetimeCoins)),
-    coinBalance: Math.max(0, Math.floor(save.coinBalance)),
-    highScore: Math.max(0, Math.floor(save.highScore)),
-    bestDistance: Math.max(0, Math.floor(save.bestDistance)),
+    lifetimeCoins: toNonNegInt(save.lifetimeCoins),
+    coinBalance: toNonNegInt(save.coinBalance),
+    highScore: toNonNegInt(save.highScore),
+    bestDistance: toNonNegInt(save.bestDistance),
     selectedCharacter,
     unlockedCharacters,
     upgrades: sanitizeUpgrades(save.upgrades),
     boosters,
     equippedBoosters,
-    claimedCoins: Math.max(0, Math.floor(save.blockchain.claimedCoins)),
-    onChainBestScore: Math.max(0, Math.floor(save.blockchain.onChainBestScore)),
+    claimedCoins: toNonNegInt(save.blockchain.claimedCoins),
+    onChainBestScore: toNonNegInt(save.blockchain.onChainBestScore),
     mintedYetiIds,
   };
 }
@@ -521,15 +528,32 @@ interface CloudDailyRunDoc {
   score: number;
   distance: number;
   runCoins: number;
+  suiAddress?: string;
   createdAt?: Timestamp;
 }
 
 const VALID_CHARACTER_IDS = new Set<CharacterId>(CHARACTERS.map((c) => c.id));
 const VALID_DIFFICULTIES = new Set<DifficultyId>(['easy', 'normal', 'hard']);
 
+export function sanitizePublicSuiAddress(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let trimmed = raw.trim().slice(0, 100);
+  if (!trimmed) return '';
+  if (trimmed.startsWith('@') && trimmed.length > 1) {
+    trimmed = `${trimmed.slice(1).toLowerCase()}.sui`;
+  }
+  if (/^0x[a-fA-F0-9]{1,64}$/.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  if (/^[a-zA-Z0-9_\-]{1,64}\.sui$/i.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  return '';
+}
+
 /**
- * Records an immutable, PII-free community run score in /dailyRuns/{runId}
- * for the rolling 24-hour Daily Top Run leaderboard.
+ * Records a PII-free community run score in /dailyRuns/{runId}
+ * for the rolling 24-hour Top 20 Daily Runs leaderboard.
  */
 export async function recordDailyRun(
   user: User,
@@ -568,6 +592,7 @@ export async function recordDailyRun(
     : 'normal';
   const distance = Math.min(10_000_000, Math.max(0, Math.floor(Number.isFinite(run.distance) ? run.distance : 0)));
   const runCoins = Math.min(10_000_000, Math.max(0, Math.floor(Number.isFinite(run.runCoins) ? run.runCoins : 0)));
+  const suiAddress = sanitizePublicSuiAddress(save.blockchain.suiIdentifier);
 
   try {
     await setDoc(runRef, {
@@ -579,6 +604,7 @@ export async function recordDailyRun(
       score: cleanScore,
       distance,
       runCoins,
+      suiAddress,
       createdAt: serverTimestamp(),
     });
   } catch (err) {
@@ -595,8 +621,82 @@ export async function recordDailyRun(
     score: cleanScore,
     distance,
     runCoins,
+    suiAddress,
     createdAtMs: Date.now(),
   };
+}
+
+function buildDailyLeaderboardFromDocs(
+  docs: QueryDocumentSnapshot[],
+  cutoffMs: number,
+  maxEntries: number,
+): DailyLeaderboardEntry[] {
+  const bestByPlayer = new Map<string, DailyLeaderboardEntry>();
+  const latestAddressByPlayer = new Map<string, string>();
+
+  for (const d of docs) {
+    const raw = d.data() as Partial<CloudDailyRunDoc>;
+    if (!raw || typeof raw.uid !== 'string' || typeof raw.score !== 'number' || raw.score < 1) {
+      continue;
+    }
+    const createdAtMs = raw.createdAt ? raw.createdAt.toMillis() : Date.now();
+    if (createdAtMs < cutoffMs) continue;
+
+    const cleanSui = sanitizePublicSuiAddress(raw.suiAddress);
+    if (cleanSui && !latestAddressByPlayer.has(raw.uid)) {
+      latestAddressByPlayer.set(raw.uid, cleanSui);
+    }
+
+    const entry: DailyLeaderboardEntry = {
+      id: d.id,
+      uid: raw.uid,
+      displayName: (typeof raw.displayName === 'string' && raw.displayName.trim()) || 'Yeti Runner',
+      photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
+      characterId: VALID_CHARACTER_IDS.has(raw.characterId as CharacterId)
+        ? (raw.characterId as CharacterId)
+        : 'og_lofi',
+      difficulty: VALID_DIFFICULTIES.has(raw.difficulty as DifficultyId)
+        ? (raw.difficulty as DifficultyId)
+        : 'normal',
+      score: Math.floor(raw.score),
+      distance:
+        typeof raw.distance === 'number' && Number.isFinite(raw.distance)
+          ? Math.max(0, Math.floor(raw.distance))
+          : 0,
+      runCoins:
+        typeof raw.runCoins === 'number' && Number.isFinite(raw.runCoins)
+          ? Math.max(0, Math.floor(raw.runCoins))
+          : 0,
+      suiAddress: cleanSui,
+      createdAtMs,
+    };
+
+    const existingBest = bestByPlayer.get(entry.uid);
+    if (
+      !existingBest ||
+      entry.score > existingBest.score ||
+      (entry.score === existingBest.score && entry.distance > existingBest.distance)
+    ) {
+      bestByPlayer.set(entry.uid, entry);
+    }
+  }
+
+  for (const [uid, entry] of bestByPlayer.entries()) {
+    if (!entry.suiAddress) {
+      const addr = latestAddressByPlayer.get(uid);
+      if (addr) {
+        entry.suiAddress = addr;
+      }
+    }
+  }
+
+  return Array.from(bestByPlayer.values())
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.distance !== a.distance) return b.distance - a.distance;
+      return b.createdAtMs - a.createdAtMs;
+    })
+    .slice(0, maxEntries);
 }
 
 /**
@@ -604,7 +704,7 @@ export async function recordDailyRun(
  * Uses a single-field createdAt range query (zero composite index required)
  * and ranks each player's highest 24-hour run client-side.
  */
-export async function fetchDailyTopRuns(maxEntries = 10): Promise<DailyLeaderboardEntry[]> {
+export async function fetchDailyTopRuns(maxEntries = 20): Promise<DailyLeaderboardEntry[]> {
   const cutoffMs = Date.now() - DAILY_LEADERBOARD_WINDOW_MS;
   const cutoffTs = Timestamp.fromMillis(cutoffMs);
 
@@ -621,48 +721,83 @@ export async function fetchDailyTopRuns(maxEntries = 10): Promise<DailyLeaderboa
     handleFirestoreError(err, OperationType.LIST, 'dailyRuns');
   }
 
-  const bestByPlayer = new Map<string, DailyLeaderboardEntry>();
+  return buildDailyLeaderboardFromDocs(snap.docs, cutoffMs, maxEntries);
+}
 
-  for (const d of snap.docs) {
-    const raw = d.data() as Partial<CloudDailyRunDoc>;
-    if (!raw || typeof raw.uid !== 'string' || typeof raw.score !== 'number' || raw.score < 1) {
-      continue;
-    }
-    const createdAtMs = raw.createdAt ? raw.createdAt.toMillis() : 0;
-    if (createdAtMs < cutoffMs) continue;
+/**
+ * Subscribes in real-time via Firestore onSnapshot to the rolling 24-hour Top 20 Daily Runs.
+ */
+export function subscribeToDailyTopRuns(
+  maxEntries: number,
+  onData: (entries: DailyLeaderboardEntry[]) => void,
+  onError?: (err: Error) => void,
+): () => void {
+  const cutoffMs = Date.now() - DAILY_LEADERBOARD_WINDOW_MS;
+  const cutoffTs = Timestamp.fromMillis(cutoffMs);
+  const q = query(
+    collection(db, 'dailyRuns'),
+    where('createdAt', '>=', cutoffTs),
+    orderBy('createdAt', 'desc'),
+    limit(200),
+  );
 
-    const entry: DailyLeaderboardEntry = {
-      id: d.id,
-      uid: raw.uid,
-      displayName: (typeof raw.displayName === 'string' && raw.displayName.trim()) || 'Yeti Runner',
-      photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
-      characterId: VALID_CHARACTER_IDS.has(raw.characterId as CharacterId)
-        ? (raw.characterId as CharacterId)
-        : 'og_lofi',
-      difficulty: VALID_DIFFICULTIES.has(raw.difficulty as DifficultyId)
-        ? (raw.difficulty as DifficultyId)
-        : 'normal',
-      score: Math.floor(raw.score),
-      distance: typeof raw.distance === 'number' && Number.isFinite(raw.distance) ? Math.max(0, Math.floor(raw.distance)) : 0,
-      runCoins: typeof raw.runCoins === 'number' && Number.isFinite(raw.runCoins) ? Math.max(0, Math.floor(raw.runCoins)) : 0,
-      createdAtMs,
-    };
+  return onSnapshot(
+    q,
+    (snap) => {
+      const entries = buildDailyLeaderboardFromDocs(snap.docs, cutoffMs, maxEntries);
+      onData(entries);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'dailyRuns');
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
+      }
+    },
+  );
+}
 
-    const existingBest = bestByPlayer.get(entry.uid);
-    if (
-      !existingBest ||
-      entry.score > existingBest.score ||
-      (entry.score === existingBest.score && entry.distance > existingBest.distance)
-    ) {
-      bestByPlayer.set(entry.uid, entry);
-    }
+/**
+ * Updates the verified runner's public Sui gift address on their recent /dailyRuns documents
+ * (within the 48h rule window) so the live leaderboard reflects it immediately.
+ */
+export async function updateUserDailyRunsSuiAddress(
+  user: User,
+  rawSuiAddress: string,
+): Promise<number> {
+  if (!user.emailVerified) return 0;
+  const cleanAddr = sanitizePublicSuiAddress(rawSuiAddress);
+  const cutoff46hTs = Timestamp.fromMillis(Date.now() - 46 * 60 * 60 * 1000);
+
+  let snap;
+  try {
+    const q = query(
+      collection(db, 'dailyRuns'),
+      where('createdAt', '>=', cutoff46hTs),
+      orderBy('createdAt', 'desc'),
+      limit(200),
+    );
+    snap = await getDocs(q);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'dailyRuns');
   }
 
-  return Array.from(bestByPlayer.values())
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (b.distance !== a.distance) return b.distance - a.distance;
-      return b.createdAtMs - a.createdAtMs;
-    })
-    .slice(0, maxEntries);
+  const myDocs = snap.docs.filter((d) => {
+    const raw = d.data() as Partial<CloudDailyRunDoc>;
+    return raw.uid === user.uid && sanitizePublicSuiAddress(raw.suiAddress) !== cleanAddr;
+  });
+
+  if (myDocs.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const d of myDocs.slice(0, 100)) {
+      batch.update(d.ref, { suiAddress: cleanAddr });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `dailyRuns/${myDocs[0]?.id ?? 'batch'}`);
+  }
+
+  return myDocs.length;
 }

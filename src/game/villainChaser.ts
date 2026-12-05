@@ -311,6 +311,56 @@ export class VillainChaserController {
     this.root.position.set(this.x, 0, this.z);
   }
 
+  /**
+   * Positions and animates Baron Frostbane storming in to bust the Yeti during the 3D in-game intro.
+   */
+  public updateIntroAmbush(dt: number, elapsed: number, ambushFactor: number): void {
+    const f = THREE.MathUtils.clamp(ambushFactor, 0, 1);
+    if (f <= 0.01) {
+      this.root.visible = false;
+      return;
+    }
+    this.root.visible = true;
+    // Stride forward from behind right into frame behind the Yeti
+    this.x = THREE.MathUtils.lerp(2.6, 0.72, Math.min(1, f * 1.4));
+    this.z = THREE.MathUtils.lerp(5.8, 1.55, Math.min(1, f * 1.4));
+    this.y = Math.sin(Math.min(1, f * 1.8) * Math.PI) * 0.55;
+    this.root.position.set(this.x, 0, this.z);
+    this.bodyPivot.position.y = this.y;
+    this.bodyPivot.rotation.set(0.08, 0.36, 0);
+    this.bodyPivot.scale.set(1, 1, 1);
+
+    this.contactShadow.scale.setScalar(Math.max(0.4, 1 - this.y * 0.14));
+    (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = 0.55;
+
+    this.leftJetFlame.visible = f < 0.75;
+    this.rightJetFlame.visible = f < 0.75;
+    this.stunRing1.rotation.z = elapsed * 10;
+    this.stunRing2.rotation.x = elapsed * 9;
+    this.visorEye.scale.x = 1.05 + Math.sin(elapsed * 16) * 0.12;
+
+    // Aggressive point-baton bust pose
+    this.hips.position.y = 1.02;
+    this.hips.rotation.set(0, 0.25, 0);
+    this.spine.rotation.set(0.18, -0.15, 0);
+    this.chest.rotation.set(0.08, -0.18, 0);
+    this.head.rotation.set(-0.08, 0.22, 0);
+
+    this.rightShoulder.rotation.set(-1.55 + Math.sin(elapsed * 12) * 0.12, 0, -0.2);
+    this.rightElbow.rotation.x = -0.25;
+    this.leftShoulder.rotation.set(0.25, 0, 0.45);
+    this.leftElbow.rotation.x = -0.6;
+
+    this.leftHip.rotation.x = -0.35;
+    this.leftKnee.rotation.x = 0.5;
+    this.rightHip.rotation.x = 0.28;
+    this.rightKnee.rotation.x = 0.35;
+
+    const rootP = this.capeRootSpring.pitch.step(0.55, dt, 0, -0.2, 1.4);
+    this.capeRoot.rotation.set(rootP, 0, 0);
+    this.capeTip.rotation.set(rootP * 0.6, 0, 0);
+  }
+
   public hide(): void {
     this.root.visible = false;
   }

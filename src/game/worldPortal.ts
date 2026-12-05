@@ -70,6 +70,9 @@ export class WorldPortalController {
   private signCtx: CanvasRenderingContext2D;
   private signTexture: THREE.CanvasTexture;
   private signMat: THREE.MeshBasicMaterial;
+  private splitDivider: THREE.Mesh;
+  private chaosGlowStrip: THREE.Mesh;
+  private splitEnabled = true;
 
   constructor(maxAniso: number) {
     this.root.visible = false;
@@ -212,6 +215,27 @@ export class WorldPortalController {
     thresholdStrip.rotation.x = -Math.PI / 2;
     thresholdStrip.position.set(0, 0.05, 0);
     this.root.add(thresholdStrip);
+
+    // Split Portal Risk/Reward Gate divider & right-lane Chaos Warp highlight
+    const dividerMat = new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.78,
+    });
+    this.splitDivider = new THREE.Mesh(new THREE.BoxGeometry(0.22, 7.6, 0.35), dividerMat);
+    this.splitDivider.position.set(1.3, 3.8, 0.25);
+    this.root.add(this.splitDivider);
+
+    const chaosStripMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.chaosGlowStrip = new THREE.Mesh(new THREE.PlaneGeometry(3.1, 7.4), chaosStripMat);
+    this.chaosGlowStrip.position.set(2.9, 3.8, 0.28);
+    this.root.add(this.chaosGlowStrip);
   }
 
   private renderDestinationSign(sceneId: SceneId): void {
@@ -235,22 +259,37 @@ export class WorldPortalController {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    ctx.font = '700 22px "Bricolage Grotesque", sans-serif';
-    ctx.fillStyle = theme.crestHex;
-    ctx.fillText('WORLD PORTAL', w / 2, 42);
+    if (this.splitEnabled) {
+      ctx.font = '800 18px "Bricolage Grotesque", sans-serif';
+      ctx.fillStyle = '#7dd3fc';
+      ctx.textAlign = 'left';
+      ctx.fillText('LEFT: CHILL (+1 LIFE)', 28, 38);
 
-    ctx.font = '800 40px "Bricolage Grotesque", sans-serif';
+      ctx.fillStyle = '#fb923c';
+      ctx.textAlign = 'right';
+      ctx.fillText('RIGHT: CHAOS (2x SUI + SWORD)', w - 28, 38);
+      ctx.textAlign = 'center';
+    } else {
+      ctx.font = '700 22px "Bricolage Grotesque", sans-serif';
+      ctx.fillStyle = theme.crestHex;
+      ctx.fillText('WORLD PORTAL', w / 2, 42);
+    }
+
+    ctx.font = '800 38px "Bricolage Grotesque", sans-serif';
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(name, w / 2, 84);
+    ctx.fillText(name, w / 2, 86);
 
     this.signTexture.needsUpdate = true;
   }
 
-  public spawn(destinationSceneId: SceneId, startZ = -148): void {
+  public spawn(destinationSceneId: SceneId, startZ = -148, splitChoice = true): void {
     this.destination = destinationSceneId;
     this.z = startZ;
     this.active = true;
     this.crossed = false;
+    this.splitEnabled = splitChoice;
+    this.splitDivider.visible = splitChoice;
+    this.chaosGlowStrip.visible = splitChoice;
 
     const theme = SCENE_PORTAL_THEME[destinationSceneId];
     this.primaryGlowMat.color.setHex(theme.primary);
@@ -263,6 +302,10 @@ export class WorldPortalController {
 
     this.root.position.set(0, 0, this.z);
     this.root.visible = true;
+  }
+
+  public isSplitActive(): boolean {
+    return this.active && !this.crossed && this.splitEnabled;
   }
 
   public hide(): void {

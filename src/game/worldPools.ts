@@ -92,7 +92,7 @@ export function createLavaTemplePool(
 
   // Carved temple bridge stone parapets + muted terracotta ember trim (batched into 2 InstancedMeshes)
   const basaltMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2b1b15, roughness: 0.8, metalness: 0.2 }));
-  const emberEdgeMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xb45309 }));
+  const emberEdgeMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x5c240c }));
   const centerZ = wrapFrontZ - totalLength / 2;
 
   const parapetWalls = new THREE.InstancedMesh(
@@ -432,10 +432,9 @@ export function createLavaTemplePool(
       }
       if (animeCtrl) {
         const pulse = animeCtrl.state.emberPulse;
-        runeGlowMat.color.lerpColors(_emberCoolColor, _emberHotColor, pulse);
-        emberEdgeMat.color.lerpColors(_emberCoolColor, _emberHotColor, pulse * 0.85);
-        emberCoreMat.color.lerpColors(_coreCoolColor, _coreHotColor, pulse);
-        flameMat.emissiveIntensity = 0.72 + pulse * 0.95;
+        runeGlowMat.color.lerpColors(_emberCoolColor, _emberHotColor, pulse * 0.55);
+        emberCoreMat.color.lerpColors(_coreCoolColor, _coreHotColor, pulse * 0.7);
+        flameMat.emissiveIntensity = 0.65 + pulse * 0.65;
       }
       updateBraziers(dz);
       updatePendulums(dz, elapsed);
@@ -477,7 +476,7 @@ export function createNeonSewerPool(
   // Batched catwalk ledges, restrained emerald curbs, rails & side manifold pipes (easy on the eyes!)
   const ledgeMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a2433, roughness: 0.72, metalness: 0.44 }));
   const railMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.34, metalness: 0.82 }));
-  const limeGlowMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x10b981 }));
+  const limeGlowMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x134e3a }));
   const neonPipeMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x115e46,
@@ -545,7 +544,7 @@ export function createNeonSewerPool(
   );
   const sewerRibNeons = new THREE.InstancedMesh(
     trackGeo(new THREE.TorusGeometry(8.92, 0.14, 6, 12, Math.PI * 0.34)),
-    trackMat(new THREE.MeshBasicMaterial({ color: 0x059669 })),
+    trackMat(new THREE.MeshBasicMaterial({ color: 0x0f4c3a })),
     ribCount,
   );
   const flangeRings = new THREE.InstancedMesh(
@@ -565,7 +564,7 @@ export function createNeonSewerPool(
   );
   const nozzleLips = new THREE.InstancedMesh(
     trackGeo(new THREE.TorusGeometry(0.66, 0.14, 6, 10)),
-    trackMat(new THREE.MeshBasicMaterial({ color: 0x10b981 })),
+    trackMat(new THREE.MeshBasicMaterial({ color: 0x14533e })),
     ribCount,
   );
 

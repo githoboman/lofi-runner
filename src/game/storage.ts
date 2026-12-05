@@ -1,19 +1,33 @@
-import { CHARACTERS, MUSIC_BEATS, STORE_BOOSTERS, STORE_UPGRADES } from './config';
+import {
+  CHARACTERS,
+  GRAFFITI_TAGS,
+  MUSIC_BEATS,
+  SKATEBOARDS,
+  STORE_BOOSTERS,
+  STORE_UPGRADES,
+} from './config';
 import type {
   BoosterId,
   CharacterId,
   DifficultyId,
+  GhostSample,
+  GraffitiTagId,
   MintedYetiNft,
   MusicBeatId,
   OnChainReceipt,
   SaveData,
+  SkateboardId,
   SuiNetworkId,
   UpgradeId,
   WalrusYetiPin,
 } from './types';
 
-const STORAGE_KEY = 'lofi_yeti_runner_save_v3';
-const LEGACY_KEYS = ['lofi_yeti_runner_save_v2', 'lofi_yeti_runner_save_v1'];
+const STORAGE_KEY = 'lofi_yeti_runner_save_v4';
+const LEGACY_KEYS = [
+  'lofi_yeti_runner_save_v3',
+  'lofi_yeti_runner_save_v2',
+  'lofi_yeti_runner_save_v1',
+];
 
 export const DEFAULT_UPGRADES: Record<UpgradeId, number> = {
   magnet: 0,
@@ -26,7 +40,6 @@ export const DEFAULT_UPGRADES: Record<UpgradeId, number> = {
 export const DEFAULT_BOOSTERS: Record<BoosterId, number> = {
   headstart: 0,
   starter_sword: 0,
-  extra_shield: 0,
   double_coins: 0,
 };
 
@@ -40,6 +53,11 @@ export const DEFAULT_SAVE: SaveData = {
   upgrades: { ...DEFAULT_UPGRADES },
   boosters: { ...DEFAULT_BOOSTERS },
   equippedBoosters: [],
+  unlockedTags: ['lofi_classic'],
+  equippedTag: 'lofi_classic',
+  unlockedBoards: [],
+  equippedBoard: 'none',
+  bestRunPath: [],
   blockchain: {
     suiIdentifier: '',
     network: 'testnet',
@@ -78,6 +96,14 @@ function isValidMusicBeat(val: unknown): val is MusicBeatId {
   return MUSIC_BEATS.some((b) => b.id === val);
 }
 
+function isValidTag(val: unknown): val is GraffitiTagId {
+  return GRAFFITI_TAGS.some((t) => t.id === val);
+}
+
+function isValidBoard(val: unknown): val is SkateboardId {
+  return SKATEBOARDS.some((b) => b.id === val);
+}
+
 export function isCharacterUnlocked(save: SaveData, charId: CharacterId): boolean {
   if (charId === 'og_lofi') return true;
   if (save.unlockedCharacters.includes(charId)) return true;
@@ -89,11 +115,13 @@ export function isCharacterUnlocked(save: SaveData, charId: CharacterId): boolea
 export function loadSaveData(): SaveData {
   try {
     let raw = window.localStorage.getItem(STORAGE_KEY);
+    let fromLegacy = false;
     if (!raw) {
       for (const legacyKey of LEGACY_KEYS) {
         const hit = window.localStorage.getItem(legacyKey);
         if (hit) {
           raw = hit;
+          fromLegacy = true;
           break;
         }
       }
@@ -235,6 +263,56 @@ export function loadSaveData(): SaveData {
       ? parsed.settings.difficulty
       : 'normal';
 
+    const unlockedTagSet = new Set<GraffitiTagId>(['lofi_classic']);
+    if (Array.isArray(parsed.unlockedTags)) {
+      for (const t of parsed.unlockedTags) {
+        if (isValidTag(t)) unlockedTagSet.add(t);
+      }
+    }
+    let equippedTag: GraffitiTagId = isValidTag(parsed.equippedTag)
+      ? parsed.equippedTag
+      : 'lofi_classic';
+    if (!unlockedTagSet.has(equippedTag)) {
+      equippedTag = 'lofi_classic';
+    }
+
+    const unlockedBoardSet = new Set<SkateboardId>();
+    if (Array.isArray(parsed.unlockedBoards)) {
+      for (const b of parsed.unlockedBoards) {
+        if (isValidBoard(b)) {
+          // Strip legacy free auto-granted starter board on v3->v4 migration so boards must be claimed
+          if (fromLegacy && b === 'lofi_classic') continue;
+          unlockedBoardSet.add(b);
+        }
+      }
+    }
+    let equippedBoard: SkateboardId | 'none' =
+      parsed.equippedBoard === 'none'
+        ? 'none'
+        : isValidBoard(parsed.equippedBoard)
+          ? parsed.equippedBoard
+          : 'none';
+    if (equippedBoard !== 'none' && !unlockedBoardSet.has(equippedBoard)) {
+      equippedBoard = 'none';
+    }
+
+    const bestRunPath: GhostSample[] = Array.isArray(parsed.bestRunPath)
+      ? parsed.bestRunPath
+          .filter(
+            (s): s is GhostSample =>
+              Boolean(
+                s &&
+                  typeof s.d === 'number' &&
+                  typeof s.x === 'number' &&
+                  typeof s.y === 'number' &&
+                  Number.isFinite(s.d) &&
+                  Number.isFinite(s.x) &&
+                  Number.isFinite(s.y),
+              ),
+          )
+          .slice(0, 180)
+      : [];
+
     return {
       lifetimeCoins,
       coinBalance,
@@ -245,6 +323,11 @@ export function loadSaveData(): SaveData {
       upgrades,
       boosters,
       equippedBoosters,
+      unlockedTags: Array.from(unlockedTagSet),
+      equippedTag,
+      unlockedBoards: Array.from(unlockedBoardSet),
+      equippedBoard,
+      bestRunPath,
       blockchain,
       settings: {
         sfxEnabled,

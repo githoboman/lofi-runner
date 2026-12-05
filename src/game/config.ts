@@ -1,11 +1,16 @@
 import type {
   CharacterConfig,
   CharacterId,
+  DailyMutatorConfig,
   DifficultyConfig,
   DifficultyId,
+  GraffitiTagConfig,
+  GraffitiTagId,
   MusicBeatConfig,
   MusicBeatId,
   SceneId,
+  SkateboardConfig,
+  SkateboardId,
   SoundKey,
   StoreBoosterConfig,
   StoreUpgradeConfig,
@@ -99,9 +104,9 @@ export const STORE_UPGRADES: StoreUpgradeConfig[] = [
   },
   {
     id: 'shield',
-    name: 'Aegis Matrix',
-    description: 'Longer hit recovery; Lv 3+ grants +1 starting Void Shield every run.',
-    statLabel: '+0.25s recovery · +1 shield at Lv 3',
+    name: 'Phase Recovery',
+    description: 'Extends post-hit phase invulnerability so you recover safely through dense hazards.',
+    statLabel: '+0.32s recovery phase per level',
     maxLevel: 5,
     baseCost: 120,
     costStep: 95,
@@ -130,13 +135,6 @@ export const STORE_BOOSTERS: StoreBoosterConfig[] = [
     name: 'Ignited Blade',
     description: 'Start your run wielding your Yeti Signature 3D Sword immediately.',
     cost: 60,
-    maxStack: 9,
-  },
-  {
-    id: 'extra_shield',
-    name: 'Void Aegis Charge',
-    description: 'Adds +1 extra Void Shield charge to absorb an obstacle hit.',
-    cost: 50,
     maxStack: 9,
   },
   {
@@ -171,9 +169,10 @@ export const SLASH_DURATION = 0.34;
 export const STUMBLE_DURATION = 0.45;
 export const INVULNERABLE_DURATION = 1.65;
 
-export const SWORD_DURATION = 6.0;
+export const SWORD_DURATION = 5.0;
 export const STAR_DURATION = 5.0;
 export const STAR_FLY_HEIGHT = 4.4;
+export const BOARD_CLAIMED_DURATION = 15.0;
 
 export const YETI_MODEL_URL = '/assets/yeti.glb';
 
@@ -241,54 +240,64 @@ export const DIFFICULTIES: Record<DifficultyId, DifficultyConfig> = {
   easy: {
     id: 'easy',
     label: 'Easy',
-    description: '4 lives · Fast chill pace',
-    lives: 4,
-    startSpeed: 26,
-    maxSpeed: 54,
-    speedRampPerUnit: 0.0055,
+    description: '1 life · Relaxed chill pace',
+    lives: 1,
+    startSpeed: 16,
+    maxSpeed: 38,
+    speedRampPerUnit: 0.004,
     scoreMultiplier: 1.0,
   },
   normal: {
     id: 'normal',
     label: 'Normal',
-    description: '3 lives · High-speed arcade',
-    lives: 3,
-    startSpeed: 33,
-    maxSpeed: 68,
-    speedRampPerUnit: 0.0075,
+    description: '1 life · Smooth balanced arcade',
+    lives: 1,
+    startSpeed: 19,
+    maxSpeed: 46,
+    speedRampPerUnit: 0.0055,
     scoreMultiplier: 1.25,
   },
   hard: {
     id: 'hard',
     label: 'Hard',
-    description: '2 lives · Turbo · Dense gauntlets',
-    lives: 2,
-    startSpeed: 40,
-    maxSpeed: 78,
-    speedRampPerUnit: 0.0095,
+    description: '1 life · Fast & dense gauntlets',
+    lives: 1,
+    startSpeed: 23,
+    maxSpeed: 54,
+    speedRampPerUnit: 0.0072,
     scoreMultiplier: 1.6,
   },
 };
 
 /**
- * Progressive non-linear acceleration curve based on distance traveled:
- * 1. Smoothly accelerates with a super-linear opening surge (exp(- (d/scale)^1.18))
- *    so speed builds noticeably through every biome.
- * 2. Transitions seamlessly into a sustained logarithmic overdrive past 1,200m so
- *    long marathon runs keep getting progressively faster and more intense.
+ * Progressive speed curve combining comfortable opening speed with clear
+ * per-world level speed steps + smooth distance scaling & Loop 2+ overdrive.
  */
-export function computeProgressiveSpeed(diff: DifficultyConfig, distance: number): number {
+export function computeProgressiveSpeed(
+  diff: DifficultyConfig,
+  distance: number,
+  worldLevel = 0,
+): number {
   const d = Math.max(0, distance);
-  const curveScale = diff.id === 'hard' ? 1900 : diff.id === 'normal' ? 2250 : 2650;
-  const overdriveScale = diff.id === 'hard' ? 7.8 : diff.id === 'normal' ? 6.2 : 4.5;
-  const overdriveCap = diff.id === 'hard' ? 20 : diff.id === 'normal' ? 16 : 12;
+  const lvl = Math.max(0, worldLevel);
+  const curveScale = diff.id === 'hard' ? 2400 : diff.id === 'normal' ? 3000 : 3600;
+  const levelStep = diff.id === 'hard' ? 3.5 : diff.id === 'normal' ? 3.0 : 2.4;
+  const overdriveScale = diff.id === 'hard' ? 4.2 : diff.id === 'normal' ? 3.2 : 2.4;
+  const overdriveCap = diff.id === 'hard' ? 10 : diff.id === 'normal' ? 8 : 6;
 
-  const primaryProgress = 1 - Math.exp(-Math.pow(d / curveScale, 1.18));
-  const coreSpeed = diff.startSpeed + (diff.maxSpeed - diff.startSpeed) * primaryProgress;
+  // Smooth distance ramp within and across levels + distinct step-up each time you enter a new world level
+  const distanceProgress = 1 - Math.exp(-Math.pow(d / curveScale, 1.35));
+  const levelBoost = Math.min(diff.maxSpeed - diff.startSpeed, lvl * levelStep);
+  const blendedBase =
+    diff.startSpeed + (diff.maxSpeed - diff.startSpeed) * distanceProgress * 0.58 + levelBoost * 0.48;
+  const clampedCore = Math.min(diff.maxSpeed, Math.max(diff.startSpeed, blendedBase));
+
   const overdrive =
-    d > 1200 ? Math.min(overdriveCap, overdriveScale * Math.log1p((d - 1200) / 1400)) : 0;
+    d > SCENE_SWITCH_DISTANCE * 2
+      ? Math.min(overdriveCap, overdriveScale * Math.log1p((d - SCENE_SWITCH_DISTANCE * 2) / 1800))
+      : 0;
 
-  return coreSpeed + overdrive;
+  return clampedCore + overdrive;
 }
 
 export const CHARACTERS: CharacterConfig[] = [
@@ -297,8 +306,8 @@ export const CHARACTERS: CharacterConfig[] = [
     name: 'OG Lofi',
     tier: 'Tier 1 · OG Yeti',
     tagline: 'Shaggy snowy fur, glacier-blue face, sleepy eyes, and iced SUI medallion.',
-    perkName: 'Chill Flow',
-    perkDescription: '+30% bonus points on Backflips & Tail-Whip Spins plus smoother air hang-time.',
+    perkName: 'Glacier Style',
+    perkDescription: 'Home World: Glacier Summit · Classic snowy fur, glacier-blue face & iced medallion.',
     homeWorldId: 'frost_sanctuary',
     unlockCoins: 0,
     portraitUrl: '/assets/aistudio/yetihead_-lofi_cutout_logo_9c1b1a23.png',
@@ -309,8 +318,8 @@ export const CHARACTERS: CharacterConfig[] = [
     trailColor: 0x7dd3fc,
     slashColor: 0x38bdf8,
     perks: {
-      stuntBonusMult: 1.3,
-      spinHangBoost: 1.8,
+      stuntBonusMult: 1.0,
+      spinHangBoost: 0,
       swordDurationBonus: 0,
       swordReachBonus: 0,
       jumpMult: 1.0,
@@ -324,8 +333,8 @@ export const CHARACTERS: CharacterConfig[] = [
     name: 'Inferno Blaze',
     tier: 'Tier 2 · Mystic Flame',
     tagline: 'Blazing golden-crimson fire mane, roaring toothy grin, and ember claws.',
-    perkName: 'Flame Surge',
-    perkDescription: '+2.5s longer Energy Sword duration and wider forward fiery slash range.',
+    perkName: 'Caldera Style',
+    perkDescription: 'Home World: Ember Caldera · Blazing golden-crimson fire mane & ember claws.',
     homeWorldId: 'inferno_caldera',
     unlockCoins: 100,
     portraitUrl: '/assets/aistudio/LofiMysticYetis_tophero_cutout_0004_Layer-6_e5c2eaa6.png',
@@ -338,8 +347,8 @@ export const CHARACTERS: CharacterConfig[] = [
     perks: {
       stuntBonusMult: 1.0,
       spinHangBoost: 0,
-      swordDurationBonus: 2.5,
-      swordReachBonus: 4.0,
+      swordDurationBonus: 0,
+      swordReachBonus: 0,
       jumpMult: 1.0,
       coinMagnetRadius: 0,
       startShields: 0,
@@ -351,8 +360,8 @@ export const CHARACTERS: CharacterConfig[] = [
     name: 'Neon Slime',
     tier: 'Tier 3 · Ectoplasm',
     tagline: 'Translucent glowing emerald slime housing a luminous skull & ribcage.',
-    perkName: 'Elastic Bounce',
-    perkDescription: '+14% higher Jump & Backflip clearance with springy slime bounce.',
+    perkName: 'Ectoplasm Style',
+    perkDescription: 'Home World: Ectoplasm Lab · Translucent glowing emerald slime with luminous ribcage.',
     homeWorldId: 'slime_catacombs',
     unlockCoins: 220,
     portraitUrl: '/assets/aistudio/LofiMysticYetis_tophero_cutout_0002_Layer-3_70caaf95.png',
@@ -364,10 +373,10 @@ export const CHARACTERS: CharacterConfig[] = [
     slashColor: 0x4ade80,
     perks: {
       stuntBonusMult: 1.0,
-      spinHangBoost: 0.7,
+      spinHangBoost: 0,
       swordDurationBonus: 0,
       swordReachBonus: 0,
-      jumpMult: 1.14,
+      jumpMult: 1.0,
       coinMagnetRadius: 0,
       startShields: 0,
       extraInvulnSeconds: 0,
@@ -378,8 +387,8 @@ export const CHARACTERS: CharacterConfig[] = [
     name: 'Half-Cyborg',
     tier: 'Tier 3 · Mecha Legend',
     tagline: 'Split organic Lofi & chrome-white clockwork endoskeleton with optic eye.',
-    perkName: 'Magnet Core',
-    perkDescription: 'Passive magnetic field pulls nearby SUI coins toward you automatically.',
+    perkName: 'Mecha Style',
+    perkDescription: 'Home World: Mecha Foundry · Split organic fur & chrome clockwork endoskeleton.',
     homeWorldId: 'cyber_foundry',
     unlockCoins: 360,
     portraitUrl: '/assets/aistudio/LofiMysticYetis_tophero_cutout_0000_Layer-2_67fe537c.png',
@@ -395,7 +404,7 @@ export const CHARACTERS: CharacterConfig[] = [
       swordDurationBonus: 0,
       swordReachBonus: 0,
       jumpMult: 1.0,
-      coinMagnetRadius: 5.8,
+      coinMagnetRadius: 0,
       startShields: 0,
       extraInvulnSeconds: 0,
     },
@@ -405,8 +414,8 @@ export const CHARACTERS: CharacterConfig[] = [
     name: 'Void Shadow',
     tier: 'Tier 4 · Mystic Shadow',
     tagline: 'Stitched obsidian & shadow yeti with cyan horns, crystal claws & twin crescents.',
-    perkName: 'Phase Step',
-    perkDescription: 'Starts every run with +1 Void Shield to absorb a hit & longer invulnerability.',
+    perkName: 'Astral Style',
+    perkDescription: 'Home World: Astral Gallery · Stitched obsidian & shadow yeti with twin cyan crescents.',
     homeWorldId: 'void_gallery',
     unlockCoins: 500,
     portraitUrl: '/assets/aistudio/LofiMysticYetis_tophero_cutout_0006_Layer-4_c3afe048.png',
@@ -423,8 +432,8 @@ export const CHARACTERS: CharacterConfig[] = [
       swordReachBonus: 0,
       jumpMult: 1.0,
       coinMagnetRadius: 0,
-      startShields: 1,
-      extraInvulnSeconds: 0.65,
+      startShields: 0,
+      extraInvulnSeconds: 0,
     },
   },
 ];
@@ -471,4 +480,230 @@ export const AUDIO_CONFIG: Record<SoundKey, { path: string; volume: number }> = 
   flyStunt: { path: '/assets/audio/fly_stunt.wav', volume: 0.55 },
   villainSurge: { path: '/assets/audio/villain_surge.wav', volume: 0.62 },
   portalWarp: { path: '/assets/audio/portal_warp.wav', volume: 0.72 },
+  spray: { path: '/assets/audio/spray.wav', volume: 0.45 },
 };
+
+export const DAILY_MUTATORS: DailyMutatorConfig[] = [
+  {
+    id: 'low_gravity',
+    name: 'Moon-Bounce Gravity',
+    tagline: 'Floaty 0.68x gravity jumps & extended aerial stunts',
+    scoreBonusPct: 35,
+    accentHex: '#38bdf8',
+  },
+  {
+    id: 'blade_frenzy',
+    name: 'Infinite Blade Frenzy',
+    tagline: 'Signature Sword never expires · Slice everything in sight',
+    scoreBonusPct: 40,
+    accentHex: '#fb923c',
+  },
+  {
+    id: 'sky_rails',
+    name: 'Hyper Ramp Rush',
+    tagline: 'Extra Launch Boost Ramps across every world',
+    scoreBonusPct: 35,
+    accentHex: '#22d3ee',
+  },
+  {
+    id: 'coin_storm',
+    name: '2x SUI Coin Storm',
+    tagline: 'Double SUI coin drops across every lane',
+    scoreBonusPct: 30,
+    accentHex: '#facc15',
+  },
+  {
+    id: 'turbo_rush',
+    name: 'Overdrive Velocity',
+    tagline: '1.22x turbo pace from step one for huge score multipliers',
+    scoreBonusPct: 50,
+    accentHex: '#c084fc',
+  },
+];
+
+export function getTodayDailyMutator(date = new Date()): DailyMutatorConfig {
+  const utcDays = Math.floor(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) / 86_400_000,
+  );
+  return DAILY_MUTATORS[Math.abs(utcDays) % DAILY_MUTATORS.length];
+}
+
+export const GRAFFITI_TAGS: GraffitiTagConfig[] = [
+  {
+    id: 'lofi_classic',
+    name: 'LOFI Classic',
+    headline: 'LOFI',
+    subline: 'YETI WAS HERE',
+    cost: 0,
+    primaryHex: '#38bdf8',
+    secondaryHex: '#fde047',
+  },
+  {
+    id: 'sui_wave',
+    name: 'SUI Wave',
+    headline: 'SUI',
+    subline: 'TESTNET SURFER',
+    cost: 80,
+    primaryHex: '#22d3ee',
+    secondaryHex: '#ffffff',
+  },
+  {
+    id: 'frost_bite',
+    name: 'Frost Bite',
+    headline: 'FROST',
+    subline: 'ZERO CHILL',
+    cost: 120,
+    primaryHex: '#60a5fa',
+    secondaryHex: '#e0f2fe',
+  },
+  {
+    id: 'cyber_punk',
+    name: 'Mecha Stencil',
+    headline: 'MECHA',
+    subline: 'OVERCLOCKED',
+    cost: 180,
+    primaryHex: '#f472b6',
+    secondaryHex: '#22d3ee',
+  },
+  {
+    id: 'void_walker',
+    name: 'Astral Crown',
+    headline: 'VOID',
+    subline: 'CROWN RUNNER',
+    cost: 240,
+    primaryHex: '#a78bfa',
+    secondaryHex: '#fde047',
+  },
+];
+
+export function getGraffitiTagById(id: GraffitiTagId): GraffitiTagConfig {
+  return GRAFFITI_TAGS.find((t) => t.id === id) ?? GRAFFITI_TAGS[0];
+}
+
+export const SKATEBOARDS: SkateboardConfig[] = [
+  {
+    id: 'lofi_classic',
+    name: 'OG Lofi Street',
+    tagline: 'Iced SUI nose medallion, snow-fur grip trim & glacier urethane wheels.',
+    styleTag: 'Glacier Street',
+    matchedYeti: 'OG Lofi · Glacier Summit',
+    cost: 60,
+    primaryHex: '#f8fafc',
+    secondaryHex: '#5c9ce6',
+    accentHex: '#38bdf8',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'glacier_carver',
+    name: 'Glacier Summit Carver',
+    tagline: 'Translucent alpine sapphire ice swallowtail with twin snow-fin stabilizers.',
+    styleTag: 'Sapphire Ice',
+    matchedYeti: 'OG Lofi · Glacier Summit',
+    cost: 110,
+    primaryHex: '#bae6fd',
+    secondaryHex: '#0369a1',
+    accentHex: '#7dd3fc',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'ember_shredder',
+    name: 'Blaze Ember Shredder',
+    tagline: 'Charred basalt flame deck with forged iron bash guards & molten brass pipes.',
+    styleTag: 'Ember Twin-Tip',
+    matchedYeti: 'Inferno Blaze · Ember Caldera',
+    cost: 160,
+    primaryHex: '#431407',
+    secondaryHex: '#b45309',
+    accentHex: '#f97316',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'sui_wave_longboard',
+    name: 'Caldera Magma Longboard',
+    tagline: 'Volcanic obsidian pintail inlaid with glowing lava conduits & bronze rims.',
+    styleTag: 'Volcanic Pintail',
+    matchedYeti: 'Inferno Blaze · Ember Caldera',
+    cost: 220,
+    primaryHex: '#27120c',
+    secondaryHex: '#ea580c',
+    accentHex: '#fde047',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'slime_hover',
+    name: 'Ectoplasm Bone Hover',
+    tagline: 'Translucent glowing slime shell housing a neon rib-spine & twin repulsor pods.',
+    styleTag: 'Slime Hover',
+    matchedYeti: 'Neon Slime · Ectoplasm Lab',
+    cost: 280,
+    primaryHex: '#052e16',
+    secondaryHex: '#22c55e',
+    accentHex: '#4ade80',
+    boardType: 'hover',
+  },
+  {
+    id: 'buzzsaw_rig',
+    name: 'Lab Hazard Sawboard',
+    tagline: 'Bio-vat steel deck armed with glowing toxic canisters & spinning saw wheels.',
+    styleTag: 'Toxic Saw Rig',
+    matchedYeti: 'Neon Slime · Ectoplasm Lab',
+    cost: 340,
+    primaryHex: '#14532d',
+    secondaryHex: '#facc15',
+    accentHex: '#4ade80',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'cyber_blade',
+    name: 'Half-Cyborg 50/50 Mech',
+    tagline: 'Split-anatomy deck: half organic glacier wood, half chrome gears & cyan optic.',
+    styleTag: '50/50 Split Mech',
+    matchedYeti: 'Half-Cyborg · Mecha Foundry',
+    cost: 410,
+    primaryHex: '#0f172a',
+    secondaryHex: '#60a5fa',
+    accentHex: '#22d3ee',
+    boardType: 'wheeled',
+  },
+  {
+    id: 'plasma_splitboard',
+    name: 'Foundry Reactor Split',
+    tagline: 'Dual stealth carbon hydro-skis bridged by a spinning plasma core & thrusters.',
+    styleTag: 'Plasma Split',
+    matchedYeti: 'Half-Cyborg · Mecha Foundry',
+    cost: 480,
+    primaryHex: '#0f172a',
+    secondaryHex: '#e879f9',
+    accentHex: '#38bdf8',
+    boardType: 'hover',
+  },
+  {
+    id: 'void_crescent',
+    name: 'Void Shadow Horned',
+    tagline: 'Stitched obsidian deck with twin cyan void horns, gold plates & eclipse rings.',
+    styleTag: 'Void Hover',
+    matchedYeti: 'Void Shadow · Astral Gallery',
+    cost: 560,
+    primaryHex: '#1e1b2e',
+    secondaryHex: '#38bdf8',
+    accentHex: '#a78bfa',
+    boardType: 'hover',
+  },
+  {
+    id: 'gold_royale',
+    name: 'Astral Sovereign 24K',
+    tagline: '24K brushed gold gallery frame with obsidian marble & crimson astral ruby.',
+    styleTag: '24K Astral Crown',
+    matchedYeti: 'Void Shadow · Astral Gallery',
+    cost: 650,
+    primaryHex: '#facc15',
+    secondaryHex: '#1e1b2e',
+    accentHex: '#f43f5e',
+    boardType: 'wheeled',
+  },
+];
+
+export function getSkateboardById(id: SkateboardId): SkateboardConfig {
+  return SKATEBOARDS.find((b) => b.id === id) ?? SKATEBOARDS[0];
+}
+

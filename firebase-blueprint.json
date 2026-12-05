@@ -178,7 +178,7 @@
     },
     "DailyRunEntry": {
       "title": "DailyRunEntry",
-      "description": "Immutable, PII-free community run score entry used to rank the Daily Top Run leaderboard for the rolling 24-hour window.",
+      "description": "PII-free community run score entry used to rank the Top 20 Daily Runs leaderboard for the rolling 24-hour window, with optional public Sui gift address.",
       "type": "object",
       "properties": {
         "uid": {
@@ -222,6 +222,12 @@
           "type": "number",
           "description": "SUI Runner Coins collected during the run (non-negative integer, bounded)."
         },
+        "suiAddress": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "^(|0x[a-fA-F0-9]{1,64}|[a-zA-Z0-9_\\-]{1,64}\\.sui)$",
+          "description": "Optional public Sui wallet address (0x...) or SuiNS name (name.sui) added by the runner for community gifts."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -252,7 +258,7 @@
     },
     "/dailyRuns/{runId}": {
       "schema": { "$ref": "#/entities/DailyRunEntry" },
-      "description": "Immutable, PII-free community run entries queried within the rolling 24-hour window for the Daily Top Run top-10 leaderboard."
+      "description": "PII-free community run entries queried in real-time within the rolling 24-hour window for the Top 20 Daily Runs leaderboard."
     }
   }
 }

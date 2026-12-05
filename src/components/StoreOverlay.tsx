@@ -9,20 +9,31 @@ import {
   Rocket,
   Shield,
   Sparkles,
+  SprayCan,
   Sword,
   TrendingUp,
   Zap,
 } from 'lucide-react';
 import {
   CHARACTERS,
+  GRAFFITI_TAGS,
+  SCENE_NAMES,
+  SKATEBOARDS,
   STORE_BOOSTERS,
   STORE_UPGRADES,
   getUpgradeCost,
 } from '../game/config';
 import { isCharacterUnlocked } from '../game/storage';
-import type { BoosterId, CharacterId, SaveData, UpgradeId } from '../game/types';
+import type {
+  BoosterId,
+  CharacterId,
+  GraffitiTagId,
+  SaveData,
+  SkateboardId,
+  UpgradeId,
+} from '../game/types';
 
-type StoreTab = 'upgrades' | 'boosters' | 'yetis';
+type StoreTab = 'upgrades' | 'boosters' | 'boards' | 'yetis' | 'tags';
 
 interface StoreOverlayProps {
   save: SaveData;
@@ -32,6 +43,10 @@ interface StoreOverlayProps {
   onToggleBooster: (boosterId: BoosterId) => void;
   onUnlockCharacter: (charId: CharacterId) => void;
   onEquipCharacter: (charId: CharacterId) => void;
+  onUnlockTag: (tagId: GraffitiTagId) => void;
+  onEquipTag: (tagId: GraffitiTagId) => void;
+  onUnlockBoard: (boardId: SkateboardId) => void;
+  onEquipBoard: (boardId: SkateboardId | 'none') => void;
 }
 
 function UpgradeIcon({ id }: { id: UpgradeId }) {
@@ -55,8 +70,6 @@ function BoosterIcon({ id }: { id: BoosterId }) {
       return <Rocket className="h-5 w-5 text-amber-300" />;
     case 'starter_sword':
       return <Flame className="h-5 w-5 text-orange-300" />;
-    case 'extra_shield':
-      return <Shield className="h-5 w-5 text-violet-300" />;
     case 'double_coins':
       return <Zap className="h-5 w-5 text-emerald-300" />;
   }
@@ -70,6 +83,10 @@ export function StoreOverlay({
   onToggleBooster,
   onUnlockCharacter,
   onEquipCharacter,
+  onUnlockTag,
+  onEquipTag,
+  onUnlockBoard,
+  onEquipBoard,
 }: StoreOverlayProps) {
   const [tab, setTab] = useState<StoreTab>('upgrades');
 
@@ -116,7 +133,9 @@ export function StoreOverlay({
                   id: 'boosters',
                   label: armedCount > 0 ? `Boosters (${armedCount})` : 'Boosters',
                 },
+                { id: 'boards', label: 'Skateboards' },
                 { id: 'yetis', label: 'Yeti Unlocks' },
+                { id: 'tags', label: 'Graffiti Tags' },
               ] as { id: StoreTab; label: string }[]
             ).map((item) => {
               const active = tab === item.id;
@@ -297,6 +316,135 @@ export function StoreOverlay({
             </div>
           )}
 
+          {tab === 'boards' && (
+            <div className="space-y-3">
+              <div className="arcade-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs text-sky-200/95">
+                <span>
+                  Claim &amp; equip a skateboard below to start your run riding it on a 15s timer with a 1-hit crash shield until it disappears.
+                </span>
+                {save.equippedBoard !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => onEquipBoard('none')}
+                    className="arcade-btn-sm arcade-btn-slate rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer whitespace-nowrap touch-manipulation"
+                  >
+                    Ride On Foot
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {SKATEBOARDS.map((board) => {
+                  const unlocked = save.unlockedBoards.includes(board.id);
+                  const equipped = save.equippedBoard === board.id;
+                  const canAfford = save.coinBalance >= board.cost;
+
+                  return (
+                    <div
+                      key={board.id}
+                      className={`arcade-card flex flex-col justify-between gap-3 rounded-xl p-3.5 ${
+                        equipped ? 'ring-2 ring-sky-400/75' : ''
+                      }`}
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        {/* Stylized miniature 3D deck graphic swatch */}
+                        <div className="arcade-well relative flex h-16 w-14 shrink-0 flex-col items-center justify-center rounded-xl p-1.5">
+                          <div
+                            className="relative flex h-11 w-7 items-center justify-center rounded-[10px] border-2 border-[#040711] shadow-[0_2px_6px_rgba(0,0,0,0.45)]"
+                            style={{
+                              background: `linear-gradient(155deg, ${board.primaryHex} 0%, ${board.secondaryHex} 100%)`,
+                            }}
+                          >
+                            <div
+                              className="h-7 w-1.5 rounded-sm"
+                              style={{ backgroundColor: board.accentHex }}
+                            />
+                            {board.boardType === 'wheeled' ? (
+                              <>
+                                <span
+                                  className="absolute -left-1 top-1.5 h-2 w-1 rounded-xs border border-[#040711]"
+                                  style={{ backgroundColor: board.accentHex }}
+                                />
+                                <span
+                                  className="absolute -right-1 top-1.5 h-2 w-1 rounded-xs border border-[#040711]"
+                                  style={{ backgroundColor: board.accentHex }}
+                                />
+                                <span
+                                  className="absolute -left-1 bottom-1.5 h-2 w-1 rounded-xs border border-[#040711]"
+                                  style={{ backgroundColor: board.accentHex }}
+                                />
+                                <span
+                                  className="absolute -right-1 bottom-1.5 h-2 w-1 rounded-xs border border-[#040711]"
+                                  style={{ backgroundColor: board.accentHex }}
+                                />
+                              </>
+                            ) : (
+                              <span
+                                className="absolute -bottom-1 h-1.5 w-4 rounded-xs opacity-90"
+                                style={{
+                                  backgroundColor: board.accentHex,
+                                  boxShadow: `0 0 8px ${board.accentHex}`,
+                                }}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white truncate">
+                              {board.name}
+                            </h3>
+                            <span className="rounded-md border border-white/15 bg-[#080f1e] px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-slate-300 shrink-0">
+                              {board.boardType === 'hover' ? 'Hover' : 'Wheels'}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold" style={{ color: board.accentHex }}>
+                            <span>{board.styleTag}</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="text-slate-300/90 font-semibold">{board.matchedYeti}</span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-300 leading-snug line-clamp-2">
+                            {board.tagline}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end">
+                        {equipped ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-extrabold text-sky-300 whitespace-nowrap">
+                            <Check className="h-3.5 w-3.5" />
+                            Equipped
+                          </span>
+                        ) : unlocked ? (
+                          <button
+                            type="button"
+                            onClick={() => onEquipBoard(board.id)}
+                            className="arcade-btn-sm arcade-btn-slate rounded-xl px-4 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[38px]"
+                          >
+                            Equip Board
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!canAfford}
+                            onClick={() => onUnlockBoard(board.id)}
+                            className={`arcade-btn-sm flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold whitespace-nowrap tabular-nums cursor-pointer touch-manipulation min-h-[38px] ${
+                              canAfford ? 'arcade-btn-gold' : 'arcade-btn-slate'
+                            }`}
+                          >
+                            <Coins className="h-3.5 w-3.5" />
+                            Unlock · {board.cost}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {tab === 'yetis' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {CHARACTERS.map((char) => {
@@ -323,10 +471,10 @@ export function StoreOverlay({
                           {char.name}
                         </div>
                         <div className="text-[11px] font-bold" style={{ color: char.accentHex }}>
-                          {char.perkName}
+                          Home World · {SCENE_NAMES[char.homeWorldId]}
                         </div>
                         <div className="mt-0.5 text-[11px] text-slate-400 line-clamp-2">
-                          {char.perkDescription}
+                          {char.tagline}
                         </div>
                       </div>
                     </div>
@@ -362,6 +510,94 @@ export function StoreOverlay({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {tab === 'tags' && (
+            <div className="space-y-3">
+              <div className="arcade-well flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs text-sky-200/95">
+                <SprayCan className="h-4 w-4 shrink-0 text-sky-300" />
+                <span>
+                  Paint your equipped tag on the 3D start wall and flash it mid-run with <strong className="text-white">E</strong> or the Emote button for style score!
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {GRAFFITI_TAGS.map((tag) => {
+                  const unlocked = tag.cost === 0 || save.unlockedTags.includes(tag.id);
+                  const equipped = save.equippedTag === tag.id;
+                  const canAfford = save.coinBalance >= tag.cost;
+
+                  return (
+                    <div
+                      key={tag.id}
+                      className={`arcade-card flex flex-col justify-between gap-3 rounded-xl p-3.5 ${
+                        equipped ? 'ring-2 ring-sky-400/75' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex h-14 w-20 shrink-0 flex-col items-center justify-center rounded-xl border-2 border-[#040711] bg-[#080f1e] px-1.5 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+                          style={{
+                            boxShadow: `inset 0 0 18px ${tag.primaryHex}26`,
+                          }}
+                        >
+                          <span
+                            className="font-[var(--font-display)] text-sm font-extrabold leading-none tracking-tight"
+                            style={{ color: tag.primaryHex }}
+                          >
+                            {tag.headline}
+                          </span>
+                          <span
+                            className="mt-1 text-[8px] font-extrabold uppercase tracking-wider leading-none"
+                            style={{ color: tag.secondaryHex }}
+                          >
+                            {tag.subline}
+                          </span>
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="font-[var(--font-display)] text-sm font-extrabold text-white truncate">
+                            {tag.name}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-300">
+                            {tag.cost === 0 ? 'Starter Spray Stencil' : 'Custom Wall Stencil + Emote'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end">
+                        {equipped ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-extrabold text-sky-300 whitespace-nowrap">
+                            <Check className="h-3.5 w-3.5" />
+                            Equipped
+                          </span>
+                        ) : unlocked ? (
+                          <button
+                            type="button"
+                            onClick={() => onEquipTag(tag.id)}
+                            className="arcade-btn-sm arcade-btn-slate rounded-xl px-4 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap touch-manipulation min-h-[38px]"
+                          >
+                            Equip Tag
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!canAfford}
+                            onClick={() => onUnlockTag(tag.id)}
+                            className={`arcade-btn-sm flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold whitespace-nowrap tabular-nums cursor-pointer touch-manipulation min-h-[38px] ${
+                              canAfford ? 'arcade-btn-gold' : 'arcade-btn-slate'
+                            }`}
+                          >
+                            <Coins className="h-3.5 w-3.5" />
+                            Unlock · {tag.cost}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

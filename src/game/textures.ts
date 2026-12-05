@@ -119,97 +119,98 @@ export function createRoadTexture(sceneId: SceneId, maxAniso: number): THREE.Can
       ctx.fillRect(Math.random() * w, Math.random() * h, 3, 3);
     }
 
-    ctx.fillStyle = '#0284c7';
+    ctx.fillStyle = '#3b82b6';
     ctx.fillRect(10, 0, 12, h);
     ctx.fillRect(w - 22, 0, 12, h);
-    for (let y = 12; y < h; y += 56) {
-      ctx.fillRect(172, y, 7, 30);
-      ctx.fillRect(333, y, 7, 30);
+    ctx.fillStyle = 'rgba(2, 132, 199, 0.45)';
+    for (let y = 32; y < h; y += 256) {
+      ctx.fillRect(172, y, 6, 84);
+      ctx.fillRect(334, y, 6, 84);
     }
   } else if (sceneId === 'inferno_caldera') {
     // Inferno Blaze's Volcanic Temple Causeway: dark roasted basalt flagstones with subtle deep amber seams
     ctx.fillStyle = '#1c120e';
     ctx.fillRect(0, 0, w, h);
 
-    for (let y = 0; y < h; y += 64) {
-      ctx.fillStyle = y % 128 === 0 ? '#271913' : '#20140f';
-      ctx.fillRect(0, y, w, 60);
-      ctx.fillStyle = 'rgba(154, 52, 18, 0.34)';
-      ctx.fillRect(0, y + 60, w, 4);
+    for (let y = 0; y < h; y += 128) {
+      ctx.fillStyle = y % 256 === 0 ? '#241712' : '#1e130e';
+      ctx.fillRect(0, y, w, 122);
+      ctx.fillStyle = 'rgba(124, 45, 18, 0.25)';
+      ctx.fillRect(0, y + 122, w, 6);
     }
 
-    // Grounded dark terracotta & warm amber temple curbs
-    ctx.fillStyle = '#7c2d12';
+    // Grounded dark terracotta temple curbs (muted to stay calm at high speed)
+    ctx.fillStyle = '#5c240e';
     ctx.fillRect(8, 0, 16, h);
     ctx.fillRect(w - 24, 0, 16, h);
-    ctx.fillStyle = '#c2410c';
+    ctx.fillStyle = '#7c2d12';
     ctx.fillRect(12, 0, 6, h);
     ctx.fillRect(w - 18, 0, 6, h);
 
-    // Subtle ember-amber lane chevrons
-    ctx.fillStyle = '#b45309';
-    for (let y = 14; y < h; y += 58) {
-      ctx.fillRect(172, y, 8, 32);
-      ctx.fillRect(332, y, 8, 32);
+    // Calm wide-spaced ember lane guides
+    ctx.fillStyle = 'rgba(180, 83, 9, 0.48)';
+    for (let y = 36; y < h; y += 256) {
+      ctx.fillRect(172, y, 6, 88);
+      ctx.fillRect(334, y, 6, 88);
     }
   } else if (sceneId === 'slime_catacombs') {
     // Neon Slime's Industrial Lab: dark slate steel deck with restrained deep emerald accents
     ctx.fillStyle = '#0f161b';
     ctx.fillRect(0, 0, w, h);
 
-    for (let y = 0; y < h; y += 24) {
-      ctx.fillStyle = y % 48 === 0 ? '#18222a' : '#131b22';
-      ctx.fillRect(24, y, w - 48, 20);
-      ctx.fillStyle = 'rgba(20, 83, 65, 0.22)';
-      ctx.fillRect(24, y + 20, w - 48, 4);
+    for (let y = 0; y < h; y += 64) {
+      ctx.fillStyle = y % 128 === 0 ? '#162028' : '#121a21';
+      ctx.fillRect(24, y, w - 48, 58);
+      ctx.fillStyle = 'rgba(20, 83, 65, 0.16)';
+      ctx.fillRect(24, y + 58, w - 48, 6);
     }
 
     // Muted dark industrial containment gutters along outer edges (no harsh lime glare)
-    ctx.fillStyle = '#14382c';
+    ctx.fillStyle = '#123127';
     ctx.fillRect(0, 0, 24, h);
     ctx.fillRect(w - 24, 0, 24, h);
-    ctx.fillStyle = '#1f6f52';
+    ctx.fillStyle = '#1a4d3e';
     ctx.fillRect(9, 0, 6, h);
     ctx.fillRect(w - 15, 0, 6, h);
 
-    // Subtle deep-emerald lane dashes for clean readability without eye strain
-    ctx.fillStyle = '#2a8563';
-    for (let y = 10; y < h; y += 48) {
-      ctx.fillRect(172, y, 7, 28);
-      ctx.fillRect(333, y, 7, 28);
+    // Calm wide-spaced deep-emerald lane dashes
+    ctx.fillStyle = 'rgba(42, 133, 99, 0.45)';
+    for (let y = 36; y < h; y += 256) {
+      ctx.fillRect(172, y, 6, 84);
+      ctx.fillRect(334, y, 6, 84);
     }
   } else if (sceneId === 'cyber_foundry') {
-    // Half-Cyborg's Pure Cyberpunk City: wet rain-slick dark asphalt with glowing cyan & magenta circuit strips
+    // Half-Cyborg's Pure Cyberpunk City: wet rain-slick dark asphalt with subtle cyan & plum circuit strips
     ctx.fillStyle = '#0b1020';
     ctx.fillRect(0, 0, w, h);
 
     // Subtle glossy wet asphalt reflection streaks
-    for (let i = 0; i < 900; i++) {
-      ctx.fillStyle = i % 3 === 0 ? 'rgba(56,189,248,0.08)' : 'rgba(168,85,247,0.07)';
-      ctx.fillRect(Math.random() * w, Math.random() * h, 4, 18);
+    for (let i = 0; i < 650; i++) {
+      ctx.fillStyle = i % 3 === 0 ? 'rgba(56,189,248,0.05)' : 'rgba(168,85,247,0.05)';
+      ctx.fillRect(Math.random() * w, Math.random() * h, 4, 22);
     }
 
-    // Neon cyan & magenta curb rails
-    ctx.fillStyle = '#38bdf8';
+    // Muted cyan & plum curb rails (calm peripheral vision at high speed)
+    ctx.fillStyle = '#1e4e68';
     ctx.fillRect(8, 0, 10, h);
-    ctx.fillStyle = '#e879f9';
+    ctx.fillStyle = '#582c6d';
     ctx.fillRect(w - 18, 0, 10, h);
 
-    // Sleek cyber lane dashes
-    for (let y = 10; y < h; y += 54) {
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(172, y, 7, 32);
-      ctx.fillStyle = '#c084fc';
-      ctx.fillRect(333, y, 7, 32);
+    // Calm cyber lane dashes
+    for (let y = 36; y < h; y += 256) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.42)';
+      ctx.fillRect(172, y, 6, 86);
+      ctx.fillStyle = 'rgba(192, 132, 252, 0.42)';
+      ctx.fillRect(334, y, 6, 86);
     }
   } else {
-    // Void Shadow's Astral Gallery: dark polished obsidian marble with violet-gold inlays
+    // Void Shadow's Astral Gallery: dark polished obsidian marble with muted violet-gold inlays
     ctx.fillStyle = '#12101e';
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = 'rgba(167, 139, 250, 0.22)';
+    ctx.strokeStyle = 'rgba(167, 139, 250, 0.14)';
     ctx.lineWidth = 2;
-    for (let y = 0; y <= h; y += 128) {
+    for (let y = 0; y <= h; y += 256) {
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(w, y);
@@ -222,9 +223,9 @@ export function createRoadTexture(sceneId: SceneId, maxAniso: number): THREE.Can
       ctx.stroke();
     }
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
     ctx.lineWidth = 1.5;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 12; i++) {
       ctx.beginPath();
       const sx = Math.random() * w;
       const sy = Math.random() * h;
@@ -233,10 +234,10 @@ export function createRoadTexture(sceneId: SceneId, maxAniso: number): THREE.Can
       ctx.stroke();
     }
 
-    ctx.fillStyle = '#a78bfa';
+    ctx.fillStyle = '#52447d';
     ctx.fillRect(12, 0, 10, h);
     ctx.fillRect(w - 22, 0, 10, h);
-    ctx.fillStyle = 'rgba(212, 175, 55, 0.65)';
+    ctx.fillStyle = 'rgba(212, 175, 55, 0.38)';
     ctx.fillRect(174, 0, 5, h);
     ctx.fillRect(333, 0, 5, h);
   }

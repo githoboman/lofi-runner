@@ -36,6 +36,16 @@ service cloud.firestore {
       return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
     }
 
+    function isValidSuiAddressField(val) {
+      return val is string
+        && val.size() <= 100
+        && (
+          val == ''
+          || val.matches('^0x[a-fA-F0-9]{1,64}$')
+          || val.matches('^[a-zA-Z0-9_\\-]{1,64}\\.sui$')
+        );
+    }
+
     function isValidUpgradesMap(m) {
       return m is map
         && m.keys().hasOnly(['magnet', 'sword', 'star', 'shield', 'yield'])
@@ -49,11 +59,10 @@ service cloud.firestore {
 
     function isValidBoostersMap(m) {
       return m is map
-        && m.keys().hasOnly(['headstart', 'starter_sword', 'extra_shield', 'double_coins'])
-        && m.keys().hasAll(['headstart', 'starter_sword', 'extra_shield', 'double_coins'])
+        && m.keys().hasOnly(['headstart', 'starter_sword', 'double_coins'])
+        && m.keys().hasAll(['headstart', 'starter_sword', 'double_coins'])
         && m.headstart is int && m.headstart >= 0 && m.headstart <= 9
         && m.starter_sword is int && m.starter_sword >= 0 && m.starter_sword <= 9
-        && m.extra_shield is int && m.extra_shield >= 0 && m.extra_shield <= 9
         && m.double_coins is int && m.double_coins >= 0 && m.double_coins <= 9;
     }
 
@@ -111,6 +120,7 @@ service cloud.firestore {
         && data.score is int && data.score >= 1 && data.score <= 100000000
         && data.distance is int && data.distance >= 0 && data.distance <= 10000000
         && data.runCoins is int && data.runCoins >= 0 && data.runCoins <= 10000000
+        && (!('suiAddress' in data) || isValidSuiAddressField(data.suiAddress))
         && data.createdAt is timestamp;
     }
 
@@ -183,7 +193,7 @@ service cloud.firestore {
       }
     }
 
-    // Public PII-free community leaderboard runs (rolling 24-hour Daily Top Run window)
+    // Public PII-free community leaderboard runs (rolling 24-hour Top 20 Daily Runs window)
     match /dailyRuns/{runId} {
       allow get: if isValidId(runId)
         && existing().createdAt >= request.time - duration.value(48, 'h');
@@ -199,13 +209,26 @@ service cloud.firestore {
         ])
         && incoming().keys().hasOnly([
           'uid', 'displayName', 'photoURL', 'characterId', 'difficulty',
-          'score', 'distance', 'runCoins', 'createdAt'
+          'score', 'distance', 'runCoins', 'suiAddress', 'createdAt'
         ])
         && isValidDailyRun(incoming())
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid));
 
-      allow update, delete: if false;
+      // Action: Verified run owner may add/update their public Sui gift address on their recent runs
+      allow update: if isVerifiedEmail()
+        && isValidId(runId)
+        && isValidDailyRun(incoming())
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().score == existing().score
+        && incoming().distance == existing().distance
+        && incoming().runCoins == existing().runCoins
+        && existing().createdAt >= request.time - duration.value(48, 'h')
+        && incoming().diff(existing()).affectedKeys().hasOnly(['suiAddress']);
+
+      allow delete: if false;
     }
   }
 }

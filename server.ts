@@ -277,8 +277,16 @@ async function startServer() {
     const network = typeof body.network === 'string' ? body.network.trim() : '';
     const walletAddress =
       typeof body.walletAddress === 'string' ? body.walletAddress.trim().toLowerCase() : '';
+    const recipientAddress =
+      typeof body.recipientAddress === 'string' ? body.recipientAddress.trim().toLowerCase() : '';
+    const note = typeof body.note === 'string' ? body.note.trim().slice(0, 120) : '';
 
-    if (kind !== 'claim_coins' && kind !== 'submit_score' && kind !== 'mint_yeti') {
+    if (
+      kind !== 'claim_coins' &&
+      kind !== 'submit_score' &&
+      kind !== 'mint_yeti' &&
+      kind !== 'campaign_payout'
+    ) {
       res.status(400).json({ error: 'Invalid on-chain proof kind.' });
       return;
     }
@@ -290,10 +298,14 @@ async function startServer() {
       res.status(400).json({ error: 'Valid 66-character 0x Sui wallet address is required.' });
       return;
     }
+    if (recipientAddress && !/^0x[0-9a-f]{64}$/.test(recipientAddress)) {
+      res.status(400).json({ error: 'Valid 66-character 0x recipient address is required.' });
+      return;
+    }
 
     const amount =
       typeof body.amount === 'number' && Number.isFinite(body.amount)
-        ? Math.max(0, Math.min(100_000_000, Math.floor(body.amount)))
+        ? Math.max(0, Math.min(100_000_000, Number(body.amount)))
         : undefined;
     const score =
       typeof body.score === 'number' && Number.isFinite(body.score)
@@ -306,8 +318,8 @@ async function startServer() {
     const rawCharId = typeof body.characterId === 'string' ? body.characterId.trim() : '';
     const character = rawCharId ? YETI_ASSET_ALLOWLIST[rawCharId] : undefined;
 
-    if (kind === 'claim_coins' && (!amount || amount <= 0)) {
-      res.status(400).json({ error: 'Claim amount must be greater than zero.' });
+    if ((kind === 'claim_coins' || kind === 'campaign_payout') && (!amount || amount <= 0)) {
+      res.status(400).json({ error: 'Amount must be greater than zero.' });
       return;
     }
     if (kind === 'submit_score' && (!score || score <= 0)) {
@@ -328,7 +340,13 @@ async function startServer() {
         kind,
         sui_network: network,
         wallet_address: walletAddress,
-        ...(amount !== undefined ? { claimed_lofi_coins: amount } : {}),
+        ...(recipientAddress ? { recipient_address: recipientAddress } : {}),
+        ...(note ? { campaign_note: note } : {}),
+        ...(amount !== undefined
+          ? kind === 'campaign_payout'
+            ? { payout_sui: amount }
+            : { claimed_lofi_coins: Math.floor(amount) }
+          : {}),
         ...(score !== undefined ? { high_score: score } : {}),
         ...(distance !== undefined ? { best_distance_m: distance } : {}),
         ...(character

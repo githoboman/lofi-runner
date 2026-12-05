@@ -11,12 +11,17 @@ import {
   Database,
   Droplets,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileJson,
+  Gift,
   Image as ImageIcon,
+  KeyRound,
   Link2,
   LogOut,
   Package,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sparkles,
   Trophy,
@@ -25,9 +30,19 @@ import {
   User as UserIcon,
   Wallet,
 } from 'lucide-react';
-import type { ConnectedSuiWallet, DetectedSuiWallet } from '../blockchain/suiWallet';
 import {
+  getOrCreateTestnetDeployerWallet,
+  importTestnetDeployerSecretKey,
+  regenerateTestnetDeployerWallet,
+  requestTestnetFaucetSui,
+  type ConnectedSuiWallet,
+  type DetectedSuiWallet,
+  type GeneratedTestnetWallet,
+} from '../blockchain/suiWallet';
+import {
+  fetchSuiBalanceMist,
   fetchSuiNetworkHealth,
+  formatMistToSui,
   formatSuiIdentifier,
   getExplorerAddressUrl,
   getExplorerObjectUrl,
@@ -51,6 +66,7 @@ import { isCharacterUnlocked } from '../game/storage';
 import type {
   CharacterId,
   DailyLeaderboardEntry,
+  OnChainLeaderboardEntry,
   SaveData,
   SuiNetworkId,
 } from '../game/types';
@@ -70,12 +86,15 @@ interface Web3HubOverlayProps {
   dailyRuns: DailyLeaderboardEntry[];
   dailyRunsLoading: boolean;
   dailyRunsError: string | null;
+  onChainLeaderboard: OnChainLeaderboardEntry[];
   onRefreshDailyRuns: () => void;
+  onSyncBestToDailyBoard: () => void;
   onClose: () => void;
   onSignInGoogle: () => void;
   onSignOutGoogle: () => void;
   onSwitchNetwork: (network: SuiNetworkId) => void;
   onConnectWallet: (wallet: DetectedSuiWallet) => void;
+  onConnectInAppWallet: (walletOverride?: GeneratedTestnetWallet) => void;
   onDisconnectWallet: () => void;
   onRefreshOnChainState: () => void;
   onVerifyMovePackage: (packageId: string) => Promise<void>;
@@ -83,9 +102,13 @@ interface Web3HubOverlayProps {
   onCreateRunnerPass: () => void;
   onClaimCoins: () => void;
   onSubmitScore: () => void;
+  onSendCampaignReward: (params: { recipient: string; amountSui: string; note: string }) => Promise<void>;
   onMintYetiNft: (charId: CharacterId) => void;
   onPinYetiWalrus: (charId: CharacterId) => void;
   onClearWalrusError: () => void;
+  prefilledGiftRecipient?: { address: string; name?: string; rank?: number } | null;
+  onClearPrefilledGiftRecipient?: () => void;
+  onOpenFullLeaderboard?: () => void;
 }
 
 function formatRelativeAge(timestampMs: number): string {
@@ -168,12 +191,15 @@ export function Web3HubOverlay({
   dailyRuns,
   dailyRunsLoading,
   dailyRunsError,
+  onChainLeaderboard,
   onRefreshDailyRuns,
+  onSyncBestToDailyBoard,
   onClose,
   onSignInGoogle,
   onSignOutGoogle,
   onSwitchNetwork,
   onConnectWallet,
+  onConnectInAppWallet,
   onDisconnectWallet,
   onRefreshOnChainState,
   onVerifyMovePackage,
@@ -181,9 +207,13 @@ export function Web3HubOverlay({
   onCreateRunnerPass,
   onClaimCoins,
   onSubmitScore,
+  onSendCampaignReward,
   onMintYetiNft,
   onPinYetiWalrus,
   onClearWalrusError,
+  prefilledGiftRecipient,
+  onClearPrefilledGiftRecipient,
+  onOpenFullLeaderboard,
 }: Web3HubOverlayProps) {
   const [health, setHealth] = useState<SuiNetworkHealth | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -202,6 +232,39 @@ export function Web3HubOverlay({
   const network = save.blockchain.network;
   const walrusPins = save.blockchain.walrusPins ?? {};
   const pinnedCount = Object.keys(walrusPins).length;
+  const [generatedWallet, setGeneratedWallet] = useState<GeneratedTestnetWallet>(() =>
+    getOrCreateTestnetDeployerWallet(),
+  );
+  const [genBalanceMist, setGenBalanceMist] = useState<string | null>(null);
+  const [genBalanceLoading, setGenBalanceLoading] = useState(false);
+  const [faucetLoading, setFaucetLoading] = useState(false);
+  const [faucetNotice, setFaucetNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showSecretKey, setShowSecretKey] = useState(false);
+  const [showWalletTools, setShowWalletTools] = useState(false);
+  const [importKeyInput, setImportKeyInput] = useState('');
+  const [importKeyError, setImportKeyError] = useState<string | null>(null);
+
+  // Rewards campaign payout form state
+  const [rewardRecipient, setRewardRecipient] = useState(
+    () => prefilledGiftRecipient?.address || '',
+  );
+  const [rewardAmountSui, setRewardAmountSui] = useState('0.1');
+  const [rewardNote, setRewardNote] = useState(() =>
+    prefilledGiftRecipient?.name
+      ? `Gift SUI to ${prefilledGiftRecipient.name}${prefilledGiftRecipient.rank ? ` (#${prefilledGiftRecipient.rank})` : ''}`
+      : 'Top Runner Campaign Prize',
+  );
+
+  useEffect(() => {
+    if (!prefilledGiftRecipient?.address) return;
+    setRewardRecipient(prefilledGiftRecipient.address);
+    setRewardNote(
+      prefilledGiftRecipient.name
+        ? `Gift SUI to ${prefilledGiftRecipient.name}${prefilledGiftRecipient.rank ? ` (#${prefilledGiftRecipient.rank})` : ''}`
+        : 'Daily Top Run Gift',
+    );
+    onClearPrefilledGiftRecipient?.();
+  }, [prefilledGiftRecipient, onClearPrefilledGiftRecipient]);
 
   const verifiedPackageId = movePackageStatus?.verified ? movePackageStatus.packageId : null;
   const runnerPass = onChainSummary?.runnerPass ?? null;
@@ -247,6 +310,49 @@ export function Web3HubOverlay({
       active = false;
     };
   }, [network]);
+
+  const refreshDeployerBalance = (address: string) => {
+    setGenBalanceLoading(true);
+    fetchSuiBalanceMist('testnet', address)
+      .then((mist) => {
+        setGenBalanceMist(mist);
+      })
+      .catch(() => {
+        setGenBalanceMist('0');
+      })
+      .finally(() => {
+        setGenBalanceLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    if (!generatedWallet?.address) {
+      setGenBalanceMist(null);
+      return;
+    }
+    refreshDeployerBalance(generatedWallet.address);
+  }, [generatedWallet?.address]);
+
+  const handleRequestDeployerFaucet = async () => {
+    if (!generatedWallet || faucetLoading) return;
+    setFaucetLoading(true);
+    setFaucetNotice(null);
+    const res = await requestTestnetFaucetSui(generatedWallet.address);
+    if (res.ok) {
+      const amtLabel = res.totalMist ? formatMistToSui(String(res.totalMist)) : 'Testnet SUI';
+      setFaucetNotice({
+        ok: true,
+        text: `Funded ${amtLabel} on Sui Testnet${res.txDigest ? ` (tx ${res.txDigest.slice(0, 10)}...)` : ''}.`,
+      });
+      refreshDeployerBalance(generatedWallet.address);
+    } else {
+      setFaucetNotice({
+        ok: false,
+        text: res.error || 'Faucet request failed. Try the web faucet link.',
+      });
+    }
+    setFaucetLoading(false);
+  };
 
   const copyText = (key: string, text: string) => {
     if (!text) return;
@@ -461,65 +567,297 @@ export function Web3HubOverlay({
               )}
             </div>
 
-            {/* Wallet Picker (shown when no Sui wallet is connected) */}
-            {!connectedWallet && (
-              <div className="mt-3.5 border-t border-white/10 pt-3.5">
-                {detectedWallets.length > 0 ? (
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-slate-300">
-                      Detected Sui Wallets ({detectedWallets.length})
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {detectedWallets.map((w) => (
-                        <button
-                          key={w.id}
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={() => onConnectWallet(w)}
-                          className="arcade-btn-sm arcade-btn-sky flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap min-h-[40px] touch-manipulation"
-                        >
-                          {w.icon ? (
-                            <img
-                              src={w.icon}
-                              alt={w.name}
-                              className="h-4 w-4 rounded object-contain"
-                            />
-                          ) : (
-                            <Wallet className="h-4 w-4" />
-                          )}
-                          {busyAction === `connect_${w.id}` ? 'Connecting...' : `Connect ${w.name}`}
-                        </button>
-                      ))}
-                    </div>
+            {/* Built-In Ready Sui Testnet Wallet (Auto-initialized so Testnet SUI can be sent immediately) */}
+            <div className="mt-3.5 rounded-xl border border-sky-500/35 bg-sky-950/20 p-3.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-sky-500/40 bg-sky-900/35 text-sky-300">
+                    <Wallet className="h-4 w-4" />
                   </div>
-                ) : (
-                  <div className="arcade-well flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl p-3">
-                    <div className="text-xs text-slate-300">
-                      <span className="font-bold text-white">No Sui browser wallet detected.</span>{' '}
-                      Install a Sui Wallet Standard extension to sign real on-chain transactions (Walrus Testnet pinning below still works with zero wallet).
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-extrabold text-white">
+                      Built-In Sui Testnet Wallet (Ready to Fund &amp; Sign)
+                    </h4>
+                    <p className="text-[11px] text-slate-300">
+                      Send Testnet SUI directly to this address or claim from the faucet. Connect it with 1 click to sign transactions &amp; campaign payouts without extensions.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {connectedWallet?.address !== generatedWallet.address ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => onConnectInAppWallet(generatedWallet)}
+                      className="arcade-btn-sm arcade-btn-emerald flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap min-h-[36px] touch-manipulation"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Use This Wallet
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/40 bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-extrabold text-emerald-300">
+                      <Check className="h-3.5 w-3.5" />
+                      Active Signer
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowWalletTools((v) => !v)}
+                    className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-xl px-2.5 py-2 text-[11px] font-bold cursor-pointer whitespace-nowrap min-h-[36px]"
+                  >
+                    <KeyRound className="h-3 w-3 text-sky-300" />
+                    Key &amp; CLI
+                    {showWalletTools ? (
+                      <ChevronUp className="h-3 w-3" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 rounded-lg border border-sky-500/30 bg-[#040711] p-3 space-y-2.5 text-left text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 font-[var(--font-mono)]">
+                  <span className="text-slate-400 font-semibold text-[11px] shrink-0">
+                    Sui Testnet Address:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="text-sky-300 font-bold break-all text-[11px] sm:text-xs select-all">
+                      {generatedWallet.address}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText('gen_addr', generatedWallet.address)}
+                      className="arcade-btn-sm arcade-btn-slate rounded px-2 py-1 text-[10px] font-bold cursor-pointer shrink-0"
+                    >
+                      {copiedKey === 'gen_addr' ? 'Copied!' : 'Copy'}
+                    </button>
+                    <a
+                      href={getExplorerAddressUrl('testnet', generatedWallet.address)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="arcade-btn-sm arcade-btn-slate flex items-center gap-0.5 rounded px-2 py-1 text-[10px] text-sky-300 shrink-0"
+                    >
+                      SuiScan
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                  </div>
+                </div>
+
+                {/* Live Balance + 1-Click Testnet Faucet */}
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/10">
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="text-slate-400">Testnet Balance:</span>
+                    <span className="font-[var(--font-mono)] font-extrabold text-emerald-300 tabular-nums">
+                      {genBalanceMist !== null ? formatMistToSui(genBalanceMist) : 'Checking...'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={genBalanceLoading}
+                      onClick={() => refreshDeployerBalance(generatedWallet.address)}
+                      aria-label="Refresh Testnet SUI balance"
+                      className="rounded p-1 text-slate-400 hover:text-sky-300 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${genBalanceLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={faucetLoading}
+                      onClick={() => void handleRequestDeployerFaucet()}
+                      className="arcade-btn-sm arcade-btn-walrus flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-extrabold cursor-pointer whitespace-nowrap"
+                    >
+                      <Droplets className="h-3 w-3" />
+                      {faucetLoading ? 'Requesting SUI...' : '1-Click Faucet SUI'}
+                    </button>
+                    <a
+                      href={getTestnetFaucetUrl(generatedWallet.address)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-cyan-400 font-bold hover:underline"
+                    >
+                      Web Faucet
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+
+                {faucetNotice && (
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${
+                      faucetNotice.ok
+                        ? 'bg-emerald-950/60 text-emerald-200 border border-emerald-500/35'
+                        : 'bg-amber-950/60 text-amber-200 border border-amber-500/35'
+                    }`}
+                  >
+                    {faucetNotice.text}
+                  </div>
+                )}
+
+                {/* Collapsible Secret Key, Import Key, Rotate & Move CLI Commands */}
+                {showWalletTools && (
+                  <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-[var(--font-mono)]">
+                      <span className="text-slate-400 font-semibold text-[11px]">
+                        Secret Key (suiprivkey):
+                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-amber-300 truncate max-w-[150px] sm:max-w-xs">
+                          {showSecretKey
+                            ? generatedWallet.secretKey
+                            : `${generatedWallet.secretKey.slice(0, 14)}••••••••••••••••••`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowSecretKey((v) => !v)}
+                          aria-label={showSecretKey ? 'Hide secret key' : 'Reveal secret key'}
+                          className="arcade-btn-sm arcade-btn-slate rounded px-2 py-1 text-[10px] cursor-pointer shrink-0"
+                        >
+                          {showSecretKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => copyText('gen_secret', generatedWallet.secretKey)}
+                          className="arcade-btn-sm arcade-btn-slate rounded px-2 py-1 text-[10px] cursor-pointer shrink-0"
+                        >
+                          {copiedKey === 'gen_secret' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <a
-                        href="https://slush.app/"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="arcade-btn-sm arcade-btn-sky flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap"
+
+                    {/* Import existing suiprivkey or generate fresh wallet */}
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <input
+                        type="password"
+                        value={importKeyInput}
+                        onChange={(e) => {
+                          setImportKeyInput(e.target.value);
+                          setImportKeyError(null);
+                        }}
+                        placeholder="Import suiprivkey1... (saved locally in browser only)"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="flex-1 rounded-lg border border-white/15 bg-[#0a1122] px-2.5 py-1.5 font-[var(--font-mono)] text-[11px] text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!importKeyInput.trim()}
+                        onClick={() => {
+                          try {
+                            const imported = importTestnetDeployerSecretKey(importKeyInput);
+                            setGeneratedWallet(imported);
+                            setImportKeyInput('');
+                            setImportKeyError(null);
+                            setFaucetNotice(null);
+                            if (connectedWallet?.isInApp) {
+                              onConnectInAppWallet(imported);
+                            }
+                          } catch (err) {
+                            setImportKeyError(
+                              err instanceof Error ? err.message : 'Invalid secret key.',
+                            );
+                          }
+                        }}
+                        className="arcade-btn-sm arcade-btn-sky rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer whitespace-nowrap"
                       >
-                        Get Slush
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                      <a
-                        href="https://suiet.app/"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="arcade-btn-sm arcade-btn-slate flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap"
+                        Import Key
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const fresh = regenerateTestnetDeployerWallet();
+                          setGeneratedWallet(fresh);
+                          setFaucetNotice(null);
+                          if (connectedWallet?.isInApp) {
+                            onConnectInAppWallet(fresh);
+                          }
+                        }}
+                        className="arcade-btn-sm arcade-btn-slate rounded-lg px-2.5 py-1.5 text-[11px] font-bold text-amber-300 cursor-pointer whitespace-nowrap"
                       >
-                        Get Suiet
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                        New Wallet
+                      </button>
+                    </div>
+                    {importKeyError && (
+                      <p className="text-[11px] font-semibold text-rose-300">{importKeyError}</p>
+                    )}
+
+                    {/* Copyable Sui Move Contract Publish Commands */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold text-slate-300">
+                        Deploy <span className="font-[var(--font-mono)] text-sky-300">lofi_yeti_runner</span> (includes <span className="font-[var(--font-mono)]">CampaignPool</span> + <span className="font-[var(--font-mono)]">SeasonLeaderboard</span>) to Sui Testnet:
+                      </div>
+                      <div className="flex items-center justify-between gap-2 rounded bg-[#0a1122] px-2.5 py-1.5 font-[var(--font-mono)] text-[10px] text-slate-200">
+                        <span className="truncate">
+                          {`sui keytool import ${generatedWallet.secretKey} ed25519 && sui client switch --env testnet`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(
+                              'cli_import',
+                              `sui keytool import ${generatedWallet.secretKey} ed25519 && sui client switch --env testnet`,
+                            )
+                          }
+                          className="arcade-btn-sm arcade-btn-slate rounded px-2 py-0.5 text-[10px] cursor-pointer shrink-0"
+                        >
+                          {copiedKey === 'cli_import' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 rounded bg-[#0a1122] px-2.5 py-1.5 font-[var(--font-mono)] text-[10px] text-slate-200">
+                        <span className="truncate">
+                          cd contracts/lofi_yeti_runner &amp;&amp; sui client publish --gas-budget 100000000
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(
+                              'cli_publish',
+                              'cd contracts/lofi_yeti_runner && sui client publish --gas-budget 100000000',
+                            )
+                          }
+                          className="arcade-btn-sm arcade-btn-slate rounded px-2 py-0.5 text-[10px] cursor-pointer shrink-0"
+                        >
+                          {copiedKey === 'cli_publish' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
+              </div>
+            </div>
+
+            {/* External Wallet Standard Picker (shown when no Sui wallet is connected) */}
+            {!connectedWallet && detectedWallets.length > 0 && (
+              <div className="mt-3.5 border-t border-white/10 pt-3.5 space-y-2">
+                <div className="text-[11px] font-bold text-slate-300">
+                  Or Connect Installed Sui Browser Wallet ({detectedWallets.length})
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {detectedWallets.map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => onConnectWallet(w)}
+                      className="arcade-btn-sm arcade-btn-sky flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-extrabold cursor-pointer whitespace-nowrap min-h-[40px] touch-manipulation"
+                    >
+                      {w.icon ? (
+                        <img
+                          src={w.icon}
+                          alt={w.name}
+                          className="h-4 w-4 rounded object-contain"
+                        />
+                      ) : (
+                        <Wallet className="h-4 w-4" />
+                      )}
+                      {busyAction === `connect_${w.id}` ? 'Connecting...' : `Connect ${w.name}`}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -582,11 +920,11 @@ export function Web3HubOverlay({
                 className="arcade-well mt-3 rounded-xl p-3 space-y-2.5"
               >
                 <div className="text-xs font-extrabold text-white">
-                  Verify Published <span className="font-[var(--font-mono)] text-sky-300">lofi_yeti_runner</span> Package on Sui {network}
+                  Link Published <span className="font-[var(--font-mono)] text-sky-300">lofi_yeti_runner</span> Package on Sui {network} (Optional)
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Publish <span className="font-[var(--font-mono)]">contracts/lofi_yeti_runner</span> via{' '}
-                  <span className="font-[var(--font-mono)] text-slate-200">sui client publish --gas-budget 100000000</span>, then paste the resulting Package ID below. We verify it live on Sui GraphQL before activating Move entry calls.
+                  $LOFI is a token/brand built on <strong className="text-slate-200">Sui</strong>, so smart contracts deploy to <strong className="text-sky-300">Sui {network}</strong>. After running{' '}
+                  <span className="font-[var(--font-mono)] text-slate-200">sui client publish --gas-budget 100000000</span> in <span className="font-[var(--font-mono)]">contracts/lofi_yeti_runner</span>, paste the Package ID below—or skip this step and use live Sui PTB + Walrus Proof Anchoring directly.
                 </p>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
@@ -1020,6 +1358,76 @@ export function Web3HubOverlay({
             </section>
           </div>
 
+          {/* ==================== 3B. REWARDS CAMPAIGN PAYOUT SENDER ==================== */}
+          <section className="arcade-card rounded-xl p-3.5 sm:p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/10">
+              <div className="flex items-center gap-2 text-emerald-300">
+                <Send className="h-4 w-4 shrink-0" />
+                <div>
+                  <h3 className="font-[var(--font-display)] text-sm font-extrabold text-white">
+                    Rewards Campaign SUI Payouts
+                  </h3>
+                  <p className="text-[11px] text-slate-300/80">
+                    Distribute real SUI prizes from your funded wallet to leaderboard winners (`0x...` or `.sui`) with Walrus proof receipts.
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-300 tabular-nums">
+                {onChainSummary ? `Available: ${onChainSummary.suiBalanceFormatted}` : 'Connect wallet to pay'}
+              </span>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void onSendCampaignReward({
+                  recipient: rewardRecipient,
+                  amountSui: rewardAmountSui,
+                  note: rewardNote,
+                });
+              }}
+              className="mt-3 grid grid-cols-1 sm:grid-cols-12 gap-2"
+            >
+              <input
+                type="text"
+                value={rewardRecipient}
+                onChange={(e) => setRewardRecipient(e.target.value)}
+                placeholder="Winner 0x... address or name.sui"
+                autoComplete="off"
+                spellCheck={false}
+                className="sm:col-span-5 rounded-xl border-2 border-[#040711] bg-[#0e172c] px-3 py-2 font-[var(--font-mono)] text-xs text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={rewardAmountSui}
+                onChange={(e) => setRewardAmountSui(e.target.value)}
+                placeholder="Amount SUI (e.g. 0.1)"
+                inputMode="decimal"
+                className="sm:col-span-2 rounded-xl border-2 border-[#040711] bg-[#0e172c] px-3 py-2 font-[var(--font-mono)] text-xs text-amber-300 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={rewardNote}
+                onChange={(e) => setRewardNote(e.target.value)}
+                placeholder="Campaign note (e.g. #1 Daily Top Run)"
+                maxLength={64}
+                className="sm:col-span-3 rounded-xl border-2 border-[#040711] bg-[#0e172c] px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!connectedWallet || !rewardRecipient.trim() || busyAction !== null}
+                className={`arcade-btn-sm sm:col-span-2 flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold whitespace-nowrap cursor-pointer touch-manipulation ${
+                  connectedWallet && rewardRecipient.trim() && busyAction === null
+                    ? 'arcade-btn-emerald'
+                    : 'arcade-btn-slate'
+                }`}
+              >
+                <Send className="h-3.5 w-3.5" />
+                {busyAction === 'campaign_payout' ? 'Sending...' : 'Send SUI'}
+              </button>
+            </form>
+          </section>
+
           {/* ==================== 4. LIVE ON-CHAIN TX LEDGER & MOVE SPEC ==================== */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 sm:gap-4">
             <section className="arcade-card rounded-xl p-3.5 sm:p-4">
@@ -1179,6 +1587,18 @@ export function Web3HubOverlay({
                   </button>
                 )}
 
+                {account && save.highScore > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={onSyncBestToDailyBoard}
+                    className="arcade-btn-sm arcade-btn-gold flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-extrabold cursor-pointer whitespace-nowrap min-h-[36px]"
+                  >
+                    <Trophy className="h-3 w-3" />
+                    {busyAction === 'sync_board' ? 'Posting...' : 'Post My Best'}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={dailyRunsLoading}
@@ -1191,124 +1611,234 @@ export function Web3HubOverlay({
               </div>
             </div>
 
-            <div className="mt-3">
-              <div className="flex items-center gap-2 mb-2">
-                <Crown className="h-4 w-4 text-amber-300 shrink-0" />
-                <span className="font-[var(--font-display)] text-xs font-extrabold text-white">
-                  Daily Top Run · Rolling 24h Leaderboard
-                </span>
+            <div className="mt-3 space-y-4">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2">
+                    <Crown className="h-4 w-4 text-amber-300 shrink-0" />
+                    <span className="font-[var(--font-display)] text-xs font-extrabold text-white">
+                      Daily Top 20 · Live Rolling 24h Leaderboard
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="hidden sm:inline text-[10px] font-bold text-slate-400">
+                      Top 3 qualify for campaign prizes
+                    </span>
+                    {onOpenFullLeaderboard && (
+                      <button
+                        type="button"
+                        onClick={onOpenFullLeaderboard}
+                        className="arcade-btn-sm arcade-btn-gold rounded-lg px-2 py-1 text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
+                      >
+                        Top 20 View
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {dailyRunsError ? (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-rose-400/35 bg-rose-950/45 px-3.5 py-3 text-xs text-rose-200">
+                    <span>{dailyRunsError}</span>
+                    <button
+                      type="button"
+                      onClick={onRefreshDailyRuns}
+                      className="arcade-btn-sm arcade-btn-rose rounded-lg px-3 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Try Again
+                    </button>
+                  </div>
+                ) : dailyRunsLoading && dailyRuns.length === 0 ? (
+                  <div className="space-y-2">
+                    {[0, 1, 2].map((idx) => (
+                      <div
+                        key={idx}
+                        className="arcade-well flex items-center justify-between rounded-xl px-3 py-2.5"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="h-4 w-6 rounded bg-white/10" />
+                          <div className="h-8 w-8 rounded-lg bg-white/10" />
+                          <div className="space-y-1.5">
+                            <div className="h-3 w-28 rounded bg-white/10" />
+                            <div className="h-2.5 w-20 rounded bg-white/8" />
+                          </div>
+                        </div>
+                        <div className="h-4 w-16 rounded bg-white/10" />
+                      </div>
+                    ))}
+                  </div>
+                ) : dailyRuns.length === 0 ? (
+                  <div className="arcade-well rounded-xl px-4 py-3 text-xs text-slate-300">
+                    No runs posted in the last 24 hours yet.{' '}
+                    {account
+                      ? save.highScore > 0
+                        ? 'Click "Post My Best" above or complete a run to claim #1.'
+                        : 'Complete a run to claim #1 on today’s board.'
+                      : 'Sign in with Google and complete a run to claim #1.'}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {dailyRuns.slice(0, 20).map((entry, idx) => {
+                      const rank = idx + 1;
+                      const isMe = account?.uid === entry.uid;
+                      const charCfg = getCharacterById(entry.characterId);
+                      const rankColor =
+                        rank === 1
+                          ? 'text-amber-300'
+                          : rank === 2
+                            ? 'text-slate-200'
+                            : rank === 3
+                              ? 'text-orange-300'
+                              : 'text-slate-400';
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`arcade-well flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 rounded-xl px-3 py-2 ${
+                            isMe
+                              ? 'ring-1 ring-sky-400/60'
+                              : rank === 1
+                                ? 'ring-1 ring-amber-400/45'
+                                : ''
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                            <span
+                              className={`w-6 text-center font-[var(--font-mono)] text-xs font-extrabold tabular-nums shrink-0 ${rankColor}`}
+                            >
+                              #{rank}
+                            </span>
+
+                            <RunnerAvatar
+                              photoURL={entry.photoURL}
+                              displayName={entry.displayName}
+                              accentHex={charCfg.accentHex}
+                            />
+
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-extrabold text-white truncate">
+                                  {entry.displayName}
+                                </span>
+                                {rank <= 3 && (
+                                  <span className={`text-[10px] font-extrabold shrink-0 ${rankColor}`}>
+                                    · Prize Tier
+                                  </span>
+                                )}
+                                {isMe && (
+                                  <span className="text-[10px] font-extrabold text-sky-300 shrink-0">
+                                    · You
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                                <span className="font-bold" style={{ color: charCfg.accentHex }}>
+                                  {charCfg.name}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="capitalize">{entry.difficulty}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatRelativeAge(entry.createdAtMs)}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2.5 shrink-0 ml-auto">
+                            {entry.suiAddress && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRewardRecipient(entry.suiAddress || '');
+                                  setRewardNote(`Gift SUI to ${entry.displayName} (#${rank})`);
+                                }}
+                                className="arcade-btn-sm arcade-btn-emerald flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
+                              >
+                                <Gift className="h-2.5 w-2.5" />
+                                Gift SUI
+                              </button>
+                            )}
+
+                            <div className="text-right font-[var(--font-mono)] tabular-nums shrink-0">
+                              <div className="text-xs sm:text-sm font-extrabold text-white">
+                                {entry.score.toLocaleString()}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {entry.distance.toLocaleString()}m
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {dailyRunsError ? (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-rose-400/35 bg-rose-950/45 px-3.5 py-3 text-xs text-rose-200">
-                  <span>{dailyRunsError}</span>
-                  <button
-                    type="button"
-                    onClick={onRefreshDailyRuns}
-                    className="arcade-btn-sm arcade-btn-rose rounded-lg px-3 py-1.5 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    Try Again
-                  </button>
-                </div>
-              ) : dailyRunsLoading && dailyRuns.length === 0 ? (
-                <div className="space-y-2">
-                  {[0, 1, 2].map((idx) => (
-                    <div
-                      key={idx}
-                      className="arcade-well flex items-center justify-between rounded-xl px-3 py-2.5"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="h-4 w-6 rounded bg-white/10" />
-                        <div className="h-8 w-8 rounded-lg bg-white/10" />
-                        <div className="space-y-1.5">
-                          <div className="h-3 w-28 rounded bg-white/10" />
-                          <div className="h-2.5 w-20 rounded bg-white/8" />
-                        </div>
-                      </div>
-                      <div className="h-4 w-16 rounded bg-white/10" />
+              {/* On-Chain Sui Leaderboard (populated from verified HighScoreSubmitted events when Move package is linked) */}
+              {verifiedPackageId && (
+                <div className="pt-3 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-emerald-300 shrink-0" />
+                      <span className="font-[var(--font-display)] text-xs font-extrabold text-white">
+                        On-Chain Sui Leaderboard ({formatSuiIdentifier(verifiedPackageId)})
+                      </span>
                     </div>
-                  ))}
-                </div>
-              ) : dailyRuns.length === 0 ? (
-                <div className="arcade-well rounded-xl px-4 py-3 text-xs text-slate-300">
-                  No runs posted in the last 24 hours yet.{' '}
-                  {account
-                    ? 'Complete a run to claim #1 on today’s board.'
-                    : 'Sign in with Google and complete a run to claim #1.'}
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {dailyRuns.slice(0, 10).map((entry, idx) => {
-                    const rank = idx + 1;
-                    const isMe = account?.uid === entry.uid;
-                    const charCfg = getCharacterById(entry.characterId);
-                    const rankColor =
-                      rank === 1
-                        ? 'text-amber-300'
-                        : rank === 2
-                          ? 'text-slate-200'
-                          : rank === 3
-                            ? 'text-orange-300'
-                            : 'text-slate-400';
+                    <span className="text-[10px] font-semibold text-slate-400">
+                      Click Pay to fill payout address
+                    </span>
+                  </div>
 
-                    return (
-                      <div
-                        key={entry.id}
-                        className={`arcade-well flex items-center justify-between gap-3 rounded-xl px-3 py-2 ${
-                          isMe
-                            ? 'ring-1 ring-sky-400/60'
-                            : rank === 1
-                              ? 'ring-1 ring-amber-400/45'
-                              : ''
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                          <span
-                            className={`w-6 text-center font-[var(--font-mono)] text-xs font-extrabold tabular-nums shrink-0 ${rankColor}`}
-                          >
-                            #{rank}
-                          </span>
-
-                          <RunnerAvatar
-                            photoURL={entry.photoURL}
-                            displayName={entry.displayName}
-                            accentHex={charCfg.accentHex}
-                          />
-
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="text-xs font-extrabold text-white truncate">
-                                {entry.displayName}
-                              </span>
-                              {isMe && (
-                                <span className="text-[10px] font-extrabold text-sky-300 shrink-0">
-                                  · You
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                              <span className="font-bold" style={{ color: charCfg.accentHex }}>
-                                {charCfg.name}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="capitalize">{entry.difficulty}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatRelativeAge(entry.createdAtMs)}</span>
+                  {onChainLeaderboard.length === 0 ? (
+                    <div className="arcade-well rounded-xl px-4 py-3 text-xs text-slate-400">
+                      No on-chain Move scores emitted yet on Sui {network}. Submit your score above to claim #1 on-chain.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {onChainLeaderboard.map((entry, idx) => (
+                        <div
+                          key={`${entry.player}_${entry.txDigest}`}
+                          className="arcade-well flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-6 text-center font-[var(--font-mono)] font-extrabold text-emerald-300 shrink-0">
+                              #{idx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="font-[var(--font-mono)] font-bold text-sky-300 truncate">
+                                {formatSuiIdentifier(entry.player)}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {entry.characterId} · {entry.distanceM.toLocaleString()}m
+                              </div>
                             </div>
                           </div>
-                        </div>
-
-                        <div className="text-right font-[var(--font-mono)] tabular-nums shrink-0">
-                          <div className="text-xs sm:text-sm font-extrabold text-white">
-                            {entry.score.toLocaleString()}
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-[var(--font-mono)] font-extrabold text-white tabular-nums">
+                              {entry.score.toLocaleString()}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRewardRecipient(entry.player);
+                                setRewardNote(`#${idx + 1} On-Chain Leaderboard Prize`);
+                              }}
+                              className="arcade-btn-sm arcade-btn-emerald rounded-lg px-2 py-1 text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
+                            >
+                              Pay
+                            </button>
+                            <a
+                              href={getExplorerTxUrl(network, entry.txDigest)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[10px] font-bold text-sky-300 hover:underline whitespace-nowrap"
+                            >
+                              Tx
+                            </a>
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            {entry.distance.toLocaleString()}m
-                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

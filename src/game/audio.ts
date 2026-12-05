@@ -7,11 +7,12 @@ import {
 import { AUDIO_CONFIG } from './config';
 import type { SoundKey } from './types';
 
-// Lush C-major pentatonic frequencies for sparkling musical coin streaks
-const COIN_SCALE_HZ = [587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51, 1567.98];
+// Clean pentatonic pitch multipliers for sparkling musical coin streaks
+const COIN_STREAK_RATES = [1.0, 1.059, 1.122, 1.189, 1.26, 1.335, 1.414, 1.498];
 
 interface BakedSfxBank {
   uiClick: AudioBuffer;
+  coin: AudioBuffer;
   jump: AudioBuffer;
   land: AudioBuffer;
   spin: AudioBuffer;
@@ -21,6 +22,7 @@ interface BakedSfxBank {
   whoosh: AudioBuffer;
   villain: AudioBuffer;
   portal: AudioBuffer;
+  spray: AudioBuffer;
 }
 
 const BAKE_SR = 24000;
@@ -62,6 +64,26 @@ function bakeSfxBank(ctx: AudioContext): BakedSfxBank {
     const body = Math.sin(2 * Math.PI * (760 - t * 1800) * t);
     const over = Math.sin(2 * Math.PI * 1520 * t) * Math.exp(-t * 110) * 0.35;
     return (body * 0.75 + over) * env * 0.6;
+  });
+
+  // 1b. Signature Crisp Crystal SUI Coin Clink (snappy tactile transient + bright dual-step sparkle)
+  resetNoise();
+  let coinPhaseA = 0;
+  let coinPhaseB = 0;
+  const coin = createBuffer(ctx, 0.145, (_i, t, dur) => {
+    // Two-stage arcade coin inflection (B5 -> F#6 sparkle step at 30ms) with warm body
+    const fA = t < 0.03 ? 987.77 : 1318.51;
+    coinPhaseA += (2 * Math.PI * fA) / BAKE_SR;
+    coinPhaseB += (2 * Math.PI * (fA * 1.5)) / BAKE_SR;
+
+    const attack = Math.min(1, t / 0.002);
+    const env = attack * Math.exp(-t * 22) * (1 - t / dur);
+    const transient = bandNoise(0.25, 0.75) * Math.exp(-t * 145) * 0.24;
+    const warmBody = Math.sin(coinPhaseA * 0.5) * Math.exp(-t * 36) * 0.28;
+    const bellMain = Math.sin(coinPhaseA) * 0.56 + Math.sin(coinPhaseA * 2) * Math.exp(-t * 44) * 0.18;
+    const bellSparkle = Math.sin(coinPhaseB) * (t >= 0.026 ? 0.34 : 0.12) * Math.exp(-t * 26);
+
+    return (bellMain + bellSparkle + warmBody + transient) * env * 0.72;
   });
 
   // 2. Snappy airy jump pop (springy bounce + soft upward puff, zero sci-fi siren!)
@@ -168,8 +190,22 @@ function bakeSfxBank(ctx: AudioContext): BakedSfxBank {
     return (air + sub) * 0.72;
   });
 
+  // 11. Pressurized spray-paint can aerosol burst + rattle ball click
+  resetNoise();
+  const spray = createBuffer(ctx, 0.58, (_i, t, dur) => {
+    const rattleEnv = t < 0.045 ? Math.exp(-t * 95) : 0;
+    const rattle = Math.sin(2 * Math.PI * 2250 * t) * rattleEnv * 0.28;
+    const hissEnv =
+      t < 0.05
+        ? Math.max(0, (t - 0.02) / 0.03)
+        : Math.sin(Math.min(1, (t - 0.05) / (dur - 0.05)) * Math.PI);
+    const hiss = bandNoise(0.22, 0.78) * hissEnv * 0.52;
+    return (rattle + hiss) * 0.78;
+  });
+
   return {
     uiClick,
+    coin,
     jump,
     land,
     spin,
@@ -179,6 +215,7 @@ function bakeSfxBank(ctx: AudioContext): BakedSfxBank {
     whoosh,
     villain,
     portal,
+    spray,
   };
 }
 
@@ -281,15 +318,13 @@ export class SoundManager {
 
       case 'coin': {
         if (nowMs - this.lastCoinMs < 620) {
-          this.coinStreak = Math.min(this.coinStreak + 1, COIN_SCALE_HZ.length - 1);
+          this.coinStreak = Math.min(this.coinStreak + 1, COIN_STREAK_RATES.length - 1);
         } else {
           this.coinStreak = 0;
         }
         this.lastCoinMs = nowMs;
-        const hz = COIN_SCALE_HZ[this.coinStreak];
-        // Warm glassy marimba chime + delicate octave sparkle
-        this.chime(ctx, bus, hz, now, 0.11, vol * 0.42);
-        this.chime(ctx, bus, hz * 2, now + 0.018, 0.075, vol * 0.14);
+        const rate = COIN_STREAK_RATES[this.coinStreak];
+        this.playBuffer(ctx, bus, bank.coin, now, vol * 0.85, rate);
         break;
       }
 
@@ -337,6 +372,10 @@ export class SoundManager {
 
       case 'villainSurge':
         this.playBuffer(ctx, bus, bank.villain, now, vol * 0.72, 1.0);
+        break;
+
+      case 'spray':
+        this.playBuffer(ctx, bus, bank.spray, now, vol * 0.85, 0.96 + Math.random() * 0.08);
         break;
     }
   }

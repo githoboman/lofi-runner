@@ -409,7 +409,7 @@ export class WorldManager {
   private createRoadMesh(sceneId: SceneId): { mesh: THREE.Mesh; texture: THREE.CanvasTexture } {
     const spec = SCENE_SPECS[sceneId];
     const roadTex = createRoadTexture(sceneId, this.maxAniso);
-    roadTex.repeat.set(1, 24);
+    roadTex.repeat.set(1, 8);
     const roadGeo = new THREE.PlaneGeometry(9.6, TOTAL_LENGTH);
     const roadMat = new THREE.MeshStandardMaterial({
       map: roadTex,
@@ -436,7 +436,7 @@ export class WorldManager {
 
     if (sceneId === 'cyber_foundry') {
       // FLOATING TO SPACE: Clean open cosmos with ONLY ultra-fine grain tiny stars & sleek guide rails (no confusing rings!)
-      texture.repeat.set(1, 18);
+      texture.repeat.set(1, 8);
       const starCount = 260;
       const starPos = new Float32Array(starCount * 3);
       const starColors = new Float32Array(starCount * 3);
@@ -484,9 +484,9 @@ export class WorldManager {
       // Clean straight anti-gravity energy guide rails (zero distracting round tunnel rings!)
       const railGeo = new THREE.CylinderGeometry(0.14, 0.14, TOTAL_LENGTH, 8);
       railGeo.rotateX(Math.PI / 2);
-      const leftRail = new THREE.Mesh(railGeo, new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+      const leftRail = new THREE.Mesh(railGeo, new THREE.MeshBasicMaterial({ color: 0x1e6091 }));
       leftRail.position.set(-4.95, 0.95, centerZ);
-      const rightRail = new THREE.Mesh(railGeo, new THREE.MeshBasicMaterial({ color: 0xe879f9 }));
+      const rightRail = new THREE.Mesh(railGeo, new THREE.MeshBasicMaterial({ color: 0x6b21a8 }));
       rightRail.position.set(4.95, 0.95, centerZ);
       group.add(leftRail, rightRail);
 
@@ -494,7 +494,7 @@ export class WorldManager {
     }
 
     // CURVED HALF-PIPE SLIDE CHUTES (Snow Slide, Magma Slide, Slime Slide, Blackhole Slide)
-    texture.repeat.set(1, 20);
+    texture.repeat.set(1, 8);
     const chuteGeo = new THREE.CylinderGeometry(
       5.6,
       5.6,
@@ -729,11 +729,11 @@ export class WorldManager {
     const spires = new THREE.InstancedMesh(
       new THREE.OctahedronGeometry(1.25, 0),
       new THREE.MeshStandardMaterial({
-        color: 0x7dd3fc,
+        color: 0x5ea5c7,
         emissive: 0x0ea5e9,
-        emissiveIntensity: 0.35,
-        roughness: 0.16,
-        metalness: 0.25,
+        emissiveIntensity: 0.12,
+        roughness: 0.24,
+        metalness: 0.18,
       }),
       ridgeCount,
     );
@@ -777,9 +777,13 @@ export class WorldManager {
           _dummy.updateMatrix();
           ridges.setMatrixAt(rIdx, _dummy.matrix);
 
-          _dummy.position.set(side * 6.5, 1.25, z + 2);
+          _dummy.position.set(side * 9.6, 1.25, z + 2);
           _dummy.rotation.set(0.15, k, side * 0.18);
-          _dummy.scale.set(0.75, 1.75, 0.75);
+          if (k === 0) {
+            _dummy.scale.set(0.75, 1.75, 0.75);
+          } else {
+            _dummy.scale.set(0, 0, 0);
+          }
           _dummy.updateMatrix();
           spires.setMatrixAt(rIdx, _dummy.matrix);
           rIdx++;
@@ -1033,7 +1037,7 @@ export class WorldManager {
     const signCount = SEGMENT_COUNT * 4;
     const signs = new THREE.InstancedMesh(
       new THREE.BoxGeometry(0.35, 4.2, 2.0),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1.55 }),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.62 }),
       signCount,
     );
     signs.frustumCulled = false;
@@ -1047,7 +1051,7 @@ export class WorldManager {
 
     const bulbs = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1.25, 0.18, 0.45),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8 }),
+      new THREE.MeshBasicMaterial({ color: 0x1d4e6b }),
       signCount,
     );
     bulbs.frustumCulled = false;
@@ -1107,18 +1111,23 @@ export class WorldManager {
 
         for (let k = 0; k < 2; k++) {
           const z = segZ + (k === 0 ? -7.5 : 7.5);
-          _dummy.position.set(side * 9.8, 6.5 + (k % 2) * 2.6, z);
+          _dummy.position.set(side * 10.6, 6.5 + (k % 2) * 2.6, z);
           _dummy.rotation.set(0, 0, 0);
           _dummy.scale.set(1, 1, 1);
           _dummy.updateMatrix();
           signs.setMatrixAt(sIdx, _dummy.matrix);
           signs.setColorAt(sIdx, _color.setHex(neonPalette[(sIdx + seg) % neonPalette.length]));
 
-          _dummy.position.set(side * 5.8, 3.2, z);
+          if (k === 0) {
+            _dummy.scale.set(1, 1, 1);
+          } else {
+            _dummy.scale.set(0, 0, 0);
+          }
+          _dummy.position.set(side * 8.4, 3.2, z);
           _dummy.updateMatrix();
           poles.setMatrixAt(sIdx, _dummy.matrix);
 
-          _dummy.position.set(side * 5.2, 6.4, z);
+          _dummy.position.set(side * 7.8, 6.4, z);
           _dummy.updateMatrix();
           bulbs.setMatrixAt(sIdx, _dummy.matrix);
           sIdx++;
@@ -1219,7 +1228,7 @@ export class WorldManager {
       roughness: 0.25,
       metalness: 0.85,
     });
-    const lampCapMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    const lampCapMat = new THREE.MeshBasicMaterial({ color: 0x7c6832 });
 
     let colIdx = 0;
     let artCounter = 0;

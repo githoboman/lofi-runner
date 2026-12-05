@@ -14,12 +14,23 @@ export interface PooledObstacle {
   kind: ObstacleKind;
   lane: number;
   z: number;
+  prevZ: number;
   sliced: boolean;
   sliceTimer: number;
   group: THREE.Group;
   crateViews: Record<SceneId, THREE.Group>;
   overheadViews: Record<SceneId, THREE.Group>;
   specialViews: Record<SceneId, THREE.Group>;
+  mysteryView: THREE.Group;
+}
+
+export interface PooledRamp {
+  active: boolean;
+  riding: boolean;
+  launched: boolean;
+  lane: number;
+  z: number; // center Z
+  group: THREE.Group;
 }
 
 export interface PooledCoin {
@@ -87,7 +98,8 @@ interface CutFlashPlane {
 }
 
 const OBSTACLE_POOL_SIZE = 48;
-const COIN_POOL_SIZE = 120;
+const RAMP_POOL_SIZE = 6;
+const COIN_POOL_SIZE = 140;
 const POWERUP_POOL_SIZE = 6;
 const PARTICLE_POOL_SIZE = 160;
 const DEBRIS_HALF_POOL_SIZE = 24; // Up to 12 simultaneously sliced boxes (2 halves each)
@@ -152,12 +164,13 @@ function createDiagonalWedgeGeometries(): {
 }
 
 /**
- * Pooled Obstacles, SUI Gold Coins, Sword/Star Power-ups, Burst Sparks,
- * and Realistic Sheared 3D Box-Cutting Debris Physics.
+ * Pooled Obstacles, Launch Ramps, Breakable Mystery Crates,
+ * SUI Gold Coins, Sword/Star Power-ups, Burst Sparks, and Sheared 3D Debris.
  */
 export class EntityPoolManager {
   public readonly root = new THREE.Group();
   public readonly obstacles: PooledObstacle[] = [];
+  public readonly ramps: PooledRamp[] = [];
   public readonly coins: PooledCoin[] = [];
   public readonly powerups: PooledPowerup[] = [];
 
@@ -179,6 +192,8 @@ export class EntityPoolManager {
   private lastOpenLane = 1;
   private nextRowDistance = 0;
   private rowsSincePowerup = 0;
+  private rowsSinceSword = 0;
+  private rowsSinceSpecialTrack = 0;
   private lastRowHadSpecial = false;
   private lastActionGateRow = false;
   private slideMode = false;
@@ -544,6 +559,26 @@ export class EntityPoolManager {
         void_gallery: voidSpecial,
       };
 
+      // ===== 4. BREAKABLE GOLDEN MYSTERY CRATE ('mystery') =====
+      const mysteryView = new THREE.Group();
+      const mysBody = new THREE.Mesh(
+        new THREE.BoxGeometry(1.74, 1.38, 1.56),
+        galleryGoldMat,
+      );
+      mysBody.position.y = 0.7;
+      mysBody.castShadow = true;
+      const mysBand = new THREE.Mesh(
+        new THREE.BoxGeometry(1.84, 0.24, 1.66),
+        cyberCyanMat,
+      );
+      mysBand.position.y = 0.7;
+      const mysGem = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.42, 0),
+        cyberCyanMat,
+      );
+      mysGem.position.y = 1.72;
+      mysteryView.add(mysBody, mysBand, mysGem);
+
       group.add(
         frostCrate,
         infernoCrate,
@@ -560,6 +595,7 @@ export class EntityPoolManager {
         slimeSpecial,
         cyberSpecial,
         voidSpecial,
+        mysteryView,
       );
       this.root.add(group);
 
@@ -568,12 +604,69 @@ export class EntityPoolManager {
         kind: 'crate',
         lane: 1,
         z: 0,
+        prevZ: 0,
         sliced: false,
         sliceTimer: 0,
         group,
         crateViews,
         overheadViews,
         specialViews,
+        mysteryView,
+      });
+    }
+
+    // Build pooled Launch Boost Ramps (wedge ramp + glowing cyan/amber chevrons)
+    const rampNeonMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 1.2,
+      roughness: 0.16,
+      metalness: 0.5,
+    });
+    const rampShape = new THREE.Shape();
+    rampShape.moveTo(0, 0);
+    rampShape.lineTo(5.2, 0);
+    rampShape.lineTo(5.2, 1.18);
+    rampShape.closePath();
+    const rampWedgeGeo = new THREE.ExtrudeGeometry(rampShape, {
+      depth: 2.05,
+      bevelEnabled: true,
+      bevelSize: 0.04,
+      bevelThickness: 0.04,
+      bevelSegments: 1,
+    });
+    rampWedgeGeo.translate(-2.6, 0, -1.025);
+    rampWedgeGeo.rotateY(Math.PI / 2);
+
+    const chevronMat = new THREE.MeshBasicMaterial({ color: 0xfde047 });
+    const chevronGeo = new THREE.BoxGeometry(1.55, 0.07, 0.35);
+
+    for (let i = 0; i < RAMP_POOL_SIZE; i++) {
+      const group = new THREE.Group();
+      group.visible = false;
+
+      const wedge = new THREE.Mesh(rampWedgeGeo, this.steelMat);
+      wedge.castShadow = true;
+      wedge.receiveShadow = true;
+      group.add(wedge);
+
+      for (let c = 0; c < 3; c++) {
+        const zOff = 1.4 - c * 1.45;
+        const yOff = 0.28 + c * 0.32;
+        const strip = new THREE.Mesh(chevronGeo, c === 2 ? rampNeonMat : chevronMat);
+        strip.position.set(0, yOff, zOff);
+        strip.rotation.x = -0.22;
+        group.add(strip);
+      }
+
+      this.root.add(group);
+      this.ramps.push({
+        active: false,
+        riding: false,
+        launched: false,
+        lane: 1,
+        z: 0,
+        group,
       });
     }
 
@@ -722,15 +815,25 @@ export class EntityPoolManager {
       swordView.rotation.z = -0.32;
 
       const starView = new THREE.Group();
-      const starCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.62, 0), starMat);
-      const starSpike = new THREE.Mesh(new THREE.OctahedronGeometry(0.62, 0), starMat);
-      starSpike.rotation.y = Math.PI / 4;
-      starSpike.rotation.z = Math.PI / 4;
+      const jetBodyMat = new THREE.MeshStandardMaterial({
+        color: 0x0f172a,
+        roughness: 0.25,
+        metalness: 0.8,
+      });
+      const jetPack = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.56, 0.24), jetBodyMat);
+      const starCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), starMat);
+      starCore.position.set(0, 0.04, 0.14);
+      const leftWingPu = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.2, 0.06), swordBladeMat);
+      leftWingPu.position.set(-0.44, 0.08, -0.02);
+      leftWingPu.rotation.z = 0.28;
+      const rightWingPu = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.2, 0.06), swordBladeMat);
+      rightWingPu.position.set(0.44, 0.08, -0.02);
+      rightWingPu.rotation.z = -0.28;
       const starHalo = new THREE.Mesh(
-        new THREE.TorusGeometry(0.92, 0.05, 8, 24),
-        new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.7 }),
+        new THREE.TorusGeometry(0.92, 0.048, 8, 24),
+        new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.72 }),
       );
-      starView.add(starCore, starSpike, starHalo);
+      starView.add(jetPack, starCore, leftWingPu, rightWingPu, starHalo);
 
       group.add(swordView, starView);
       this.root.add(group);
@@ -788,6 +891,32 @@ export class EntityPoolManager {
         obs.group.visible = false;
       }
     }
+    for (const rp of this.ramps) {
+      if (rp.active && rp.z + 3 >= minZ && rp.z - 3 <= maxZ) {
+        rp.active = false;
+        rp.riding = false;
+        rp.launched = false;
+        rp.group.visible = false;
+      }
+    }
+  }
+
+  public elevateUpcomingCoinsForAir(targetY: number, minZ = -12): void {
+    for (const coin of this.coins) {
+      if (coin.active && coin.z < minZ) {
+        coin.y = Math.max(coin.y, targetY);
+        coin.mesh.position.y = coin.y;
+      }
+    }
+  }
+
+  public normalizeSkyCoinsAfterFlight(minZ = -18): void {
+    for (const coin of this.coins) {
+      if (coin.active && coin.z < minZ && coin.y > 2.6) {
+        coin.y = 1.05;
+        coin.mesh.position.y = coin.y;
+      }
+    }
   }
 
   public setSlideMode(active: boolean): void {
@@ -802,6 +931,8 @@ export class EntityPoolManager {
     this.lastOpenLane = 1;
     this.nextRowDistance = this.difficulty === 'hard' ? 4 : this.difficulty === 'normal' ? 16 : 26;
     this.rowsSincePowerup = 0;
+    this.rowsSinceSword = 0;
+    this.rowsSinceSpecialTrack = 0;
     this.lastRowHadSpecial = false;
     this.lastActionGateRow = false;
     this.slideMode = false;
@@ -810,6 +941,12 @@ export class EntityPoolManager {
       o.active = false;
       o.sliced = false;
       o.group.visible = false;
+    }
+    for (const rp of this.ramps) {
+      rp.active = false;
+      rp.riding = false;
+      rp.launched = false;
+      rp.group.visible = false;
     }
     for (const d of this.debrisHalves) {
       d.active = false;
@@ -832,6 +969,16 @@ export class EntityPoolManager {
       this.particleMesh.setMatrixAt(i, _zeroMat);
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  public spawnCoinFountain(centerX: number, baseZ = -26, count = 9): void {
+    const laneIdx = centerX < -1.3 ? 0 : centerX > 1.3 ? 2 : 1;
+    for (let i = 0; i < count; i++) {
+      const targetLane = (laneIdx + i) % 3;
+      const zPos = baseZ - i * 2.4;
+      const yPos = 1.15 + Math.sin((i / Math.max(1, count - 1)) * Math.PI) * 1.1;
+      this.acquireCoin(targetLane, yPos, zPos);
+    }
   }
 
   public spawnBurst(x: number, y: number, z: number, hexColor: number, count = 12): void {
@@ -982,29 +1129,38 @@ export class EntityPoolManager {
     distance: number,
     starActive: boolean,
     pauseObstacleSpawns = false,
+    railBoostRate = 1.0,
+    coinStormActive = false,
   ): void {
     const dz = speed * dt;
 
     if (distance >= this.nextRowDistance) {
       let extraStepSpacing = 0;
       if (!pauseObstacleSpawns) {
-        extraStepSpacing = this.spawnReachablePattern(SPAWN_START_Z, starActive, distance, speed);
+        extraStepSpacing = this.spawnReachablePattern(
+          SPAWN_START_Z,
+          starActive,
+          distance,
+          speed,
+          railBoostRate,
+          coinStormActive,
+        );
       }
-      // Difficulty-scaled spacing that tightens progressively across long sustained runs
-      const progressRamp = THREE.MathUtils.clamp(distance / 4500, 0, 1);
+      // Difficulty-scaled spacing tuned for smooth approachable early-run reaction windows
+      const progressRamp = THREE.MathUtils.clamp(distance / 4800, 0, 1);
       let baseSpacing: number;
       if (this.difficulty === 'hard') {
-        const timeWindow = THREE.MathUtils.lerp(0.55, 0.41, progressRamp);
-        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 18.5, 34);
+        const timeWindow = THREE.MathUtils.lerp(0.76, 0.52, progressRamp);
+        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 18, 34);
       } else if (this.difficulty === 'normal') {
-        const timeWindow = THREE.MathUtils.lerp(0.84, 0.66, progressRamp);
-        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 25, 45);
+        const timeWindow = THREE.MathUtils.lerp(1.08, 0.78, progressRamp);
+        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 22, 42);
       } else {
-        const timeWindow = THREE.MathUtils.lerp(1.02, 0.86, progressRamp);
-        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 30, 54);
+        const timeWindow = THREE.MathUtils.lerp(1.32, 0.96, progressRamp);
+        baseSpacing = THREE.MathUtils.clamp(speed * timeWindow, 26, 48);
       }
       const slideMult =
-        this.difficulty === 'hard' ? 1.02 : this.difficulty === 'normal' ? 1.12 : 1.22;
+        this.difficulty === 'hard' ? 1.04 : this.difficulty === 'normal' ? 1.14 : 1.24;
       const spacing = (this.slideMode ? baseSpacing * slideMult : baseSpacing) + extraStepSpacing;
       this.nextRowDistance = distance + spacing;
     }
@@ -1012,11 +1168,26 @@ export class EntityPoolManager {
     // Move intact obstacles
     for (const obs of this.obstacles) {
       if (!obs.active) continue;
+      obs.prevZ = obs.z;
       obs.z += dz;
       obs.group.position.z = obs.z;
+      if (obs.kind === 'mystery') {
+        obs.mysteryView.children[2].rotation.y = elapsed * 3.2;
+      }
       if (obs.z > DESPAWN_Z) {
         obs.active = false;
         obs.group.visible = false;
+      }
+    }
+
+    // Move pooled Launch Ramps
+    for (const ramp of this.ramps) {
+      if (!ramp.active) continue;
+      ramp.z += dz;
+      ramp.group.position.z = ramp.z;
+      if (ramp.z > DESPAWN_Z + 4) {
+        ramp.active = false;
+        ramp.group.visible = false;
       }
     }
 
@@ -1134,6 +1305,8 @@ export class EntityPoolManager {
     starActive: boolean,
     distance: number,
     speed: number,
+    railBoostRate = 1.0,
+    coinStormActive = false,
   ): number {
     const isHard = this.difficulty === 'hard';
     const isNormal = this.difficulty === 'normal';
@@ -1143,7 +1316,6 @@ export class EntityPoolManager {
     let openLane = prevOpenLane;
     if (isHard) {
       const candidates = [0, 1, 2].filter((l) => l !== prevOpenLane);
-      // 84% chance to force a lane change on Hard (including cross-lane swaps when on an outer lane)
       if (Math.random() < 0.84) {
         const adjacent = candidates.filter((l) => Math.abs(l - prevOpenLane) === 1);
         const canCross = candidates.length > adjacent.length && !this.lastActionGateRow;
@@ -1165,7 +1337,6 @@ export class EntityPoolManager {
     this.lastOpenLane = openLane;
 
     const otherLanes = [0, 1, 2].filter((l) => l !== openLane);
-    // Shuffle otherLanes so single-lane blocks don't always bias toward lane 0
     if (Math.random() < 0.5) {
       otherLanes.reverse();
     }
@@ -1173,14 +1344,26 @@ export class EntityPoolManager {
     const isSpaceFloat = this.slideMode && this.currentScene === 'cyber_foundry';
     const ramp = THREE.MathUtils.clamp(distance / 1800, 0, 1);
 
-    // Determine how many lanes are blocked & whether this row is a 3-Lane Action Gate
-    // (2 lanes blocked + reachable lane requires a Jump over a crate or Slide under an overhead!)
+    // Special Feature Spawn on normal road: Launch Boost Ramp leading into a high sky coin arc
+    this.rowsSinceSpecialTrack++;
+    const trackFeatureCooldown = railBoostRate > 1.2 ? 3 : 4;
+    if (!this.slideMode && !starActive && this.rowsSinceSpecialTrack >= trackFeatureCooldown && Math.random() < 0.48 * railBoostRate) {
+      this.rowsSinceSpecialTrack = 0;
+      const featureLane = openLane;
+      this.acquireRamp(featureLane, zPos);
+      const skyArc = [2.1, 3.3, 4.3, 4.9, 4.7, 3.8, 2.6];
+      for (let i = 0; i < skyArc.length; i++) {
+        this.acquireCoin(featureLane, skyArc[i], zPos - 4.8 - i * 3.1);
+      }
+      this.acquireObstacle(otherLanes[0], 'crate', zPos - 1);
+      return 24;
+    }
+
     let blockCount: number;
     let actionGateKind: 'crate' | 'overhead' | null = null;
     let extraSpacing = 0;
 
     if (this.slideMode) {
-      // On Hard slide/space chutes, block 2 lanes frequently so slides stay intense!
       blockCount = isHard ? (Math.random() < 0.62 ? 2 : 1) : isNormal ? (Math.random() < 0.25 ? 2 : 1) : 1;
     } else if (isHard) {
       const roll = Math.random();
@@ -1216,14 +1399,12 @@ export class EntityPoolManager {
       } else if (this.slideMode) {
         kind = Math.random() < (isHard ? 0.42 : 0.55) ? 'crate' : 'special';
       } else if (isHard) {
-        // Hard allows double tall unjumpable monolith walls (forcing clean weaves or Jump/Slide gates!)
         const roll = Math.random();
         if (actionGateKind !== null) {
-          // Flanking walls around an Action Gate are mostly tall monoliths so you MUST jump/slide the gate
           kind = roll < 0.72 ? 'special' : roll < 0.88 ? 'overhead' : 'crate';
-        } else if (roll < 0.46) {
+        } else if (roll < 0.44) {
           kind = 'special';
-        } else if (roll < 0.78) {
+        } else if (roll < 0.76) {
           kind = 'overhead';
         } else {
           kind = 'crate';
@@ -1239,14 +1420,16 @@ export class EntityPoolManager {
       this.acquireObstacle(lane, kind, zPos);
     }
 
-    // Place the Jump/Slide Action Gate obstacle inside the reachable lane (100% fair, high-skill)
+    // Place a Breakable Golden Mystery Crate (~14% chance when not an action gate on normal road)
+    if (!this.slideMode && !actionGateKind && blockCount === 1 && Math.random() < 0.16) {
+      this.acquireObstacle(otherLanes[1], 'mystery', zPos);
+    }
+
     if (actionGateKind) {
       this.acquireObstacle(openLane, actionGateKind, zPos);
       extraSpacing += isHard ? 2.5 : 4.0;
     }
 
-    // On Hard (normal road, non-action-gate rows), weave in staggered rhythmic slalom follow-ups!
-    // Spawns an offset obstacle behind this row in an adjacent lane for rapid zig-zag flow.
     if (isHard && !this.slideMode && !actionGateKind && Math.random() < 0.36) {
       const staggerOffset = THREE.MathUtils.clamp(speed * 0.28, 12, 17.5);
       const staggerZ = zPos - staggerOffset;
@@ -1256,9 +1439,7 @@ export class EntityPoolManager {
       this.lastOpenLane = staggerOpen;
 
       const staggerBlocked = [0, 1, 2].filter((l) => l !== staggerOpen);
-      // Block the player's just-used lane (and 55% of the time the 3rd lane too) for an authentic slalom!
       const staggerCount = Math.random() < 0.55 ? 2 : 1;
-      // Ensure openLane is first in staggerBlocked so the player MUST weave out of it
       staggerBlocked.sort((a, b) => (a === openLane ? -1 : b === openLane ? 1 : 0));
       for (let j = 0; j < staggerCount; j++) {
         const sLane = staggerBlocked[j];
@@ -1271,34 +1452,37 @@ export class EntityPoolManager {
 
     this.lastRowHadSpecial = spawnedSpecialThisRow;
 
-    // Coin lines telegraph the exact fair path (high arc over jump gate, low line under overhead gate!)
     const coinLane = openLane;
     if (starActive) {
-      const isSwoopRow = Math.random() < 0.32;
-      const baseH = isSwoopRow ? STAR_FLY_HEIGHT - 1.9 : STAR_FLY_HEIGHT + 0.5;
+      const isSwoopRow = Math.random() < 0.25;
+      const baseH = isSwoopRow ? STAR_FLY_HEIGHT - 0.8 : STAR_FLY_HEIGHT + 0.95;
       for (let i = 0; i < 6; i++) {
-        const arc = Math.sin((i / 5) * Math.PI) * 0.7;
+        const arc = Math.sin((i / 5) * Math.PI) * 0.85;
         this.acquireCoin(coinLane, baseH + arc, zPos - 7 + i * 2.7);
       }
     } else if (isSpaceFloat) {
       for (let i = 0; i < 6; i++) {
-        const wave = Math.sin((i / 5) * Math.PI) * 0.45;
-        this.acquireCoin(coinLane, 2.55 + wave, zPos - 7 + i * 2.8);
+        const wave = Math.sin((i / 5) * Math.PI) * 0.65;
+        this.acquireCoin(coinLane, 3.65 + wave, zPos - 7 + i * 2.8);
       }
     } else if (actionGateKind === 'crate') {
-      // High coin arc clearly signaling JUMP over the gate!
       const arcHeights = [1.35, 2.55, 2.95, 2.55, 1.35];
       for (let i = 0; i < 5; i++) {
         this.acquireCoin(coinLane, arcHeights[i], zPos - 4.4 + i * 2.2);
       }
     } else if (actionGateKind === 'overhead') {
-      // Low ground coin trail clearly signaling SLIDE under the overhead beam!
       for (let i = 0; i < 5; i++) {
         this.acquireCoin(coinLane, 0.58, zPos - 5.2 + i * 2.6);
       }
     } else {
       for (let i = 0; i < 5; i++) {
         this.acquireCoin(coinLane, this.slideMode ? 0.95 : 1.05, zPos - 6 + i * 2.7);
+      }
+      if (coinStormActive) {
+        const bonusLane = otherLanes[1] ?? openLane;
+        for (let i = 0; i < 4; i++) {
+          this.acquireCoin(bonusLane, 1.05, zPos - 5 + i * 2.8);
+        }
       }
 
       const crateLane = otherLanes[0];
@@ -1314,14 +1498,31 @@ export class EntityPoolManager {
     }
 
     this.rowsSincePowerup++;
-    const powerupThreshold = isHard ? 9 : 7;
-    if (this.rowsSincePowerup >= powerupThreshold && Math.random() < 0.46) {
+    this.rowsSinceSword++;
+    const powerupThreshold = isHard ? 13 : 11;
+    if (this.rowsSincePowerup >= powerupThreshold && Math.random() < 0.36) {
       this.rowsSincePowerup = 0;
-      const puKind: PowerupKind = Math.random() < 0.54 ? 'sword' : 'star';
+      const swordReady = this.rowsSinceSword >= (isHard ? 26 : 22);
+      const puKind: PowerupKind = swordReady && Math.random() < 0.28 ? 'sword' : 'star';
+      if (puKind === 'sword') {
+        this.rowsSinceSword = 0;
+      }
       this.acquirePowerup(this.lastOpenLane, puKind, zPos - (extraSpacing > 8 ? 17.5 : 11.5));
     }
 
     return extraSpacing;
+  }
+
+  private acquireRamp(lane: number, z: number): void {
+    const slot = this.ramps.find((r) => !r.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.riding = false;
+    slot.launched = false;
+    slot.lane = lane;
+    slot.z = z;
+    slot.group.position.set(LANE_X[lane], 0, z);
+    slot.group.visible = true;
   }
 
   private acquireObstacle(lane: number, kind: ObstacleKind, z: number): void {
@@ -1332,6 +1533,7 @@ export class EntityPoolManager {
     slot.kind = kind;
     slot.lane = lane;
     slot.z = z;
+    slot.prevZ = z;
     slot.sliced = false;
     slot.sliceTimer = 0;
 
@@ -1344,8 +1546,10 @@ export class EntityPoolManager {
   }
 
   private syncObstacleVisual(obs: PooledObstacle): void {
+    const isMystery = obs.kind === 'mystery';
+    obs.mysteryView.visible = isMystery;
     (Object.keys(obs.crateViews) as SceneId[]).forEach((sid) => {
-      const match = sid === this.currentScene;
+      const match = !isMystery && sid === this.currentScene;
       obs.crateViews[sid].visible = obs.kind === 'crate' && match;
       obs.overheadViews[sid].visible = obs.kind === 'overhead' && match;
       obs.specialViews[sid].visible = obs.kind === 'special' && match;
@@ -1526,6 +1730,7 @@ export class EntityPoolManager {
       slot.kind = item.kind;
       slot.lane = item.lane;
       slot.z = item.z;
+      slot.prevZ = item.z;
       slot.sliced = item.sliced;
       slot.sliceTimer = 0;
       const ox = LANE_X[item.lane];
